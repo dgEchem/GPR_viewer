@@ -10,6 +10,9 @@
 (function () {
   'use strict';
 
+  // where this file was loaded from; the analysis worker is started from the same address
+  var SCRIPT_URL = (typeof document !== 'undefined' && document.currentScript && document.currentScript.src) || '';
+
   var C_M_PER_S = 299792458.0;
   var UNIT_M = { m: 1, cm: 0.01, mm: 0.001, ft: 0.3048, in: 0.0254 };
   var UNIT_DECIMALS = { m: 3, cm: 1, mm: 0, ft: 2, in: 2, trace: 0 };
@@ -140,68 +143,75 @@
   var MAX_ANALYSIS_CELLS = 3e6; // longer scans are analysed on every n-th trace
 
   /** In-place radix-2 FFT (length must be a power of two). */
-  function fft(re, im, inverse) {
-    var n = re.length, i, j = 0, k, len, t;
+  var FFT_TABLES = {};
+  /** Sines, cosines and bit-reversed order for a size, worked out once: the
+   *  analysis runs tens of thousands of transforms of the same size per scan. */
+  function fftTable(n) {
+    var T = FFT_TABLES[n];
+    if (T) return T;
+    var cos = new Float64Array(n >> 1), sin = new Float64Array(n >> 1), rev = new Uint32Array(n), i, j = 0;
+    for (i = 0; i < n >> 1; i++) { cos[i] = Math.cos(2 * Math.PI * i / n); sin[i] = Math.sin(2 * Math.PI * i / n); }
     for (i = 1; i < n; i++) {
       var bit = n >> 1;
       for (; j & bit; bit >>= 1) j ^= bit;
       j ^= bit;
+      rev[i] = j;
+    }
+    return (FFT_TABLES[n] = { cos: cos, sin: sin, rev: rev });
+  }
+
+  function fft(re, im, inverse) {
+    var n = re.length, T = fftTable(n), cos = T.cos, sin = T.sin, rev = T.rev;
+    var i, j, k, len, half, stride, w, b, t, wr, wi, xr, xi, sign = inverse ? 1 : -1;
+    for (i = 1; i < n; i++) {
+      j = rev[i];
       if (i < j) { t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
     }
     for (len = 2; len <= n; len <<= 1) {
-      var ang = 2 * Math.PI / len * (inverse ? 1 : -1);
-      var half = len >> 1;
-      for (k = 0; k < half; k++) {
-        var wr = Math.cos(ang * k), wi = Math.sin(ang * k);
-        for (i = k; i < n; i += len) {
-          var b = i + half;
-          var xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
-          re[b] = re[i] - xr; im[b] = im[i] - xi; re[i] += xr; im[i] += xi;
+      half = len >> 1; stride = n / len;
+      for (i = 0; i < n; i += len) {
+        for (k = 0, w = 0; k < half; k++, w += stride) {
+          wr = cos[w]; wi = sign * sin[w];
+          b = i + k + half;
+          xr = re[b] * wr - im[b] * wi; xi = re[b] * wi + im[b] * wr;
+          re[b] = re[i + k] - xr; im[b] = im[i + k] - xi; re[i + k] += xr; im[i + k] += xi;
         }
       }
     }
     if (inverse) for (i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
   }
 
-  /** DFT of any length N (Bluestein), in place: f(re, im, inverse). */
-  function makeDFT(N) {
-    if ((N & (N - 1)) === 0) return fft;
-    var M = 1, n;
+  /** Hilbert transform for traces of N samples: the imaginary part of the
+   *  analytic signal, exactly as scipy.signal.hilbert defines it for any N.
+   *  It is a circular convolution with a fixed kernel, done with one pair of
+   *  FFTs, and two traces go through together (one in `re`, one in `im`), so
+   *  each trace costs a single FFT. Use: fill h.re[0..N) and h.im[0..N) with
+   *  two traces (the rest zero), call h.run(), read the results from the same
+   *  places. */
+  function makeHilbert(N) {
+    var M = 1, n, k;
     while (M < 2 * N - 1) M <<= 1;
-    var wr = new Float64Array(N), wi = new Float64Array(N);
-    var Br = new Float64Array(M), Bi = new Float64Array(M);
-    for (n = 0; n < N; n++) {
-      var a = Math.PI * ((n * n) % (2 * N)) / N;
-      wr[n] = Math.cos(a); wi[n] = -Math.sin(a);
-      Br[n] = wr[n]; Bi[n] = -wi[n];
-      if (n) { Br[M - n] = wr[n]; Bi[M - n] = -wi[n]; }
+    // kernel = inverse DFT of (-i for positive frequencies, +i for negative, 0 at DC and Nyquist)
+    var Kr = new Float64Array(M), Ki = new Float64Array(M);
+    for (n = 1; n < N; n++) {
+      var sum = 0;
+      for (k = 1; 2 * k < N; k++) sum += Math.sin(2 * Math.PI * ((k * n) % N) / N);
+      Kr[n] += 2 * sum / N;       // kernel at +n
+      Kr[M - N + n] += 2 * sum / N; // and the same value at n - N, so the convolution wraps around N
     }
-    fft(Br, Bi, false);
-    var ar = new Float64Array(M), ai = new Float64Array(M);
-    function forward(re, im) {
-      var i, t;
-      ar.fill(0); ai.fill(0);
-      for (i = 0; i < N; i++) {
-        ar[i] = re[i] * wr[i] - im[i] * wi[i];
-        ai[i] = re[i] * wi[i] + im[i] * wr[i];
+    fft(Kr, Ki, false);
+    var re = new Float64Array(M), im = new Float64Array(M);
+    return {
+      re: re, im: im,
+      run: function () {
+        var i, t;
+        fft(re, im, false);
+        for (i = 0; i < M; i++) {
+          t = re[i] * Kr[i] - im[i] * Ki[i];
+          im[i] = re[i] * Ki[i] + im[i] * Kr[i]; re[i] = t;
+        }
+        fft(re, im, true);
       }
-      fft(ar, ai, false);
-      for (i = 0; i < M; i++) {
-        t = ar[i] * Br[i] - ai[i] * Bi[i];
-        ai[i] = ar[i] * Bi[i] + ai[i] * Br[i]; ar[i] = t;
-      }
-      fft(ar, ai, true);
-      for (i = 0; i < N; i++) {
-        re[i] = ar[i] * wr[i] - ai[i] * wi[i];
-        im[i] = ar[i] * wi[i] + ai[i] * wr[i];
-      }
-    }
-    return function (re, im, inverse) {
-      var i;
-      if (!inverse) { forward(re, im); return; }
-      for (i = 0; i < N; i++) im[i] = -im[i];
-      forward(re, im);
-      for (i = 0; i < N; i++) { re[i] /= N; im[i] = -im[i] / N; }
     };
   }
 
@@ -248,19 +258,30 @@
       slidingMedian(row, hw, med);
       for (j = 0; j < nt2; j++) sig[o + j] = row[j] - med[j];
     }
+    // envelope squared = signal squared + its Hilbert transform squared, two traces at a time
     var envSq = new Float32Array(nr * nt2);
-    var dft = makeDFT(nr), re = new Float64Array(nr), im = new Float64Array(nr);
-    for (j = 0; j < nt2; j++) {
-      for (r = 0; r < nr; r++) { re[r] = sig[r * nt2 + j]; im[r] = 0; }
-      dft(re, im, false);
-      for (r = 1; r < nr; r++) { // analytic signal: double positive, drop negative
-        if (2 * r < nr) { re[r] *= 2; im[r] *= 2; }
-        else if (2 * r > nr) { re[r] = 0; im[r] = 0; }
+    var hil = makeHilbert(nr), re = hil.re, im = hil.im, x;
+    for (j = 0; j < nt2; j += 2) {
+      var pair = j + 1 < nt2;
+      re.fill(0); im.fill(0);
+      for (r = 0; r < nr; r++) { re[r] = sig[r * nt2 + j]; if (pair) im[r] = sig[r * nt2 + j + 1]; }
+      hil.run();
+      for (r = 0; r < nr; r++) {
+        x = sig[r * nt2 + j]; envSq[r * nt2 + j] = x * x + re[r] * re[r];
+        if (pair) { x = sig[r * nt2 + j + 1]; envSq[r * nt2 + j + 1] = x * x + im[r] * im[r]; }
       }
-      dft(re, im, true);
-      for (r = 0; r < nr; r++) envSq[r * nt2 + j] = re[r] * re[r] + im[r] * im[r];
     }
     return { nr: nr, nt2: nt2, step: step, sig: sig, envSq: envSq };
+  }
+
+  /** prepareAnalysis plus the frequency range of the spectrum plot (from the scan's own content). */
+  function analyseScan(data, nr, nt, dtNs) {
+    var A = prepareAnalysis(data, nr, nt);
+    var nyq = 0.5 / dtNs;
+    var sp = bandSpectrum(A, A.nt2 >> 1, 0, nr - 1, 32, dtNs);
+    var c = spectralMoments(sp.power, sp.dfGhz, 0, nyq).centroid;
+    A.fmax = Math.min(nyq, c > 0 ? niceCeil(2.5 * c) : nyq);
+    return A;
   }
 
   /** Mean over +/- half neighbours (clipped at the ends) of num/den. */
@@ -452,35 +473,41 @@
     return m ? parseInt(m[1], 10) : null;
   }
 
-  /** Pair position records with scan names -> { pairs: [[name, record]], unmatchedRows, unplaced }. */
-  function matchPositions(pos, names) {
-    var pairs = [], unmatchedRows = [], used = {};
+  /** Pair position records with the listed scans ->
+   *  { pairs: [[name, record, index]], unmatchedRows, ambiguousRows, unplaced }.
+   *  `names` are the scans in list order. Two listed scans can share a name (different scans of the
+   *  same name from two folders): a row for that name goes to the only one whose file is open
+   *  (`open`, optional, one true/false per scan), or to neither. */
+  function matchPositions(pos, names, open) {
+    var pairs = [], unmatchedRows = [], ambiguousRows = [], used = {};
+    function take(i, rec) { pairs.push([names[i], rec, i]); used[i] = true; }
     if (!pos.hasScan) {
       pos.records.forEach(function (rec, i) {
-        if (i < names.length) { pairs.push([names[i], rec]); used[names[i]] = true; }
-        else unmatchedRows.push(rec.row);
+        if (i < names.length) take(i, rec); else unmatchedRows.push(rec.row);
       });
     } else {
       var byName = {}, byNumber = {};
-      names.forEach(function (n) {
-        byName[n.toLowerCase()] = n;
-        var k = scanNumber(n);
-        if (k !== null && !(k in byNumber)) byNumber[k] = n;
+      names.forEach(function (n, i) {
+        var low = n.toLowerCase(), k = scanNumber(n);
+        (byName[low] = byName[low] || []).push(i);
+        // a number means the first scan that ends in it (and any other scan of that same name)
+        if (k !== null && (!byNumber[k] || names[byNumber[k][0]].toLowerCase() === low)) (byNumber[k] = byNumber[k] || []).push(i);
       });
       pos.records.forEach(function (rec) {
-        var id = rec.scanId, name = byName[id.toLowerCase()];
-        if (!name && id) {
+        var id = rec.scanId, list = byName[id.toLowerCase()];
+        if (!list && id) {
           var asNum = Number(id);
           var k = isFinite(asNum) && Math.floor(asNum) === asNum ? asNum : scanNumber(id);
-          if (k !== null) name = byNumber[k];
+          if (k !== null) list = byNumber[k];
         }
-        if (name) { pairs.push([name, rec]); used[name] = true; }
-        else unmatchedRows.push(rec.row);
+        if (!list) { unmatchedRows.push(rec.row); return; }
+        if (list.length > 1 && open) list = list.filter(function (i) { return open[i]; });
+        if (list.length === 1) take(list[0], rec); else ambiguousRows.push(rec.row);
       });
     }
     return {
-      pairs: pairs, unmatchedRows: unmatchedRows,
-      unplaced: names.filter(function (n) { return !used[n]; })
+      pairs: pairs, unmatchedRows: unmatchedRows, ambiguousRows: ambiguousRows,
+      unplaced: names.filter(function (n, i) { return !used[i]; })
     };
   }
 
@@ -489,11 +516,23 @@
       readPositions: readPositions, matchPositions: matchPositions,
       parseDZT: parseDZT, metersPerTrace: metersPerTrace, prepareAnalysis: prepareAnalysis,
       bandEnergyDb: bandEnergyDb, centroidProfile: centroidProfile, bandSpectrum: bandSpectrum,
-      spectralMoments: spectralMoments, dztLayout: dztLayout,
+      spectralMoments: spectralMoments, dztLayout: dztLayout, hashHex: hashHex, fft: fft, makeHilbert: makeHilbert, analyseScan: analyseScan,
       v3Basis: v3Basis, v3Proj: v3Proj, v3AutoZ: v3AutoZ, v3DepthBox: v3DepthBox
     };
   }
-  if (typeof document === 'undefined') return;
+  if (typeof document === 'undefined') {
+    // Not on a page. The page also starts this same file as a Web Worker, to do
+    // the analysis of a scan in the background so the page never freezes on it.
+    if (typeof importScripts === 'function' && typeof self !== 'undefined') {
+      self.onmessage = function (e) {
+        var m = e.data, A;
+        try { A = analyseScan(m.data, m.nr, m.nt, m.dtNs); }
+        catch (err) { self.postMessage({ id: m.id, error: String((err && err.message) || err) }); return; }
+        self.postMessage({ id: m.id, A: A }, [A.sig.buffer, A.envSq.buffer]);
+      };
+    }
+    return;
+  }
 
   // -------------------------------------------------------------------- state
 
@@ -523,11 +562,16 @@
   var job = '';           // number of the open project ('' = none: browser only)
   var pushTimers = {};
   var pushQuiet = {};     // scan key -> the waiting save is bookkeeping only
+  var pushJobs = {};      // scan key -> the project the waiting save belongs to
   var settingsTimer = null;
   var refreshControls = function () {}; // set in init: show `settings` in the controls
   var JOB_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$/;
   var PROJECT_KEYS = ['unit', 'depthGain', 'contrast', 'colormap', 'invert', 'analysis', 'profile', 'smoothM', 'bandNs'];
   var loadSeq = 0;        // only the most recent scan load is shown
+  var opening = null;     // an openProject() still waiting for the portal
+  var openSeq = 0;        // only the answer to the latest openProject() is used
+  var loadNote = '';      // a message to leave on the status line once the scan being read is shown
+  var wantedScan = null;  // the scan last asked for (it may still be loading); the arrow keys step from it
   var el = {};
 
   function $(id) { return document.getElementById(id); }
@@ -536,14 +580,26 @@
     try { var v = localStorage.getItem(STORE_PREFIX + key); return v ? JSON.parse(v) : null; }
     catch (e) { return null; }
   }
+  function storeDel(key) {
+    try { localStorage.removeItem(STORE_PREFIX + key); } catch (e) { /* storage blocked: nothing is kept there */ }
+  }
   function storeSet(key, value) {
     try { localStorage.setItem(STORE_PREFIX + key, JSON.stringify(value)); return true; }
     catch (e) { return false; }
   }
 
+  /** The name a scan is saved under: its name, plus its file's fingerprint when it has claimed a
+   *  record saved before fingerprints. The portal keeps 150 bytes: the name is cut, never the mark. */
+  function recordName(s) {
+    if (!s.pin) return s.name;
+    var mark = ' |' + s.pin, name = s.name;
+    while (name.length && utf8(name + mark).length > 150) name = name.slice(0, -1);
+    return name + mark;
+  }
+
   function scanRecord(s) {
     return {
-      name: s.name, eps: s.eps, dxM: s.dxM, dtNs: s.dtNs, nt: s.nt || null, place: s.place || null,
+      name: recordName(s), eps: s.eps, dxM: s.dxM, dtNs: s.dtNs, nt: s.nt || null, place: s.place || null,
       updated: s.updated || 0,
       picks: s.picks.map(function (p) { return { trace: p.trace, row: p.row }; })
     };
@@ -558,7 +614,10 @@
    *  the record keeps its timestamp so it cannot overwrite a newer save on the portal. */
   function saveScan(s, edited) {
     if (edited !== false) s.updated = Date.now();
-    var ok = storeSet(localKey(s.key), scanRecord(s));
+    // A scan that was only looked at keeps nothing in the browser. Browser storage is small and, on the
+    // portal, shared with its other tools, so only work that needs keeping goes there.
+    var ok = (hasWork(s) || s.updated) ? storeSet(localKey(s.key), scanRecord(s)) : true;
+    s.unsaved = !ok && !(api && job); // on this page only: nowhere else to keep it
     if (!ok && !(api && job)) setStatus('Could not save picks in this browser (storage blocked or full). Export them before leaving.');
     if (s.updated) queuePush(s, edited === false);
   }
@@ -576,12 +635,24 @@
   function clock() { return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
   function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
 
+  var leaving = false; // the page is being closed
+
   function apiCall(method, query, body) {
-    return fetch(api + (query || ''), {
-      method: method, credentials: 'same-origin', keepalive: !!body,
+    var options = {
+      method: method, credentials: 'same-origin',
+      // keepalive lets a save finish after the page has gone, but the browser allows all such requests
+      // only 64 KB between them at any moment: used for every save, a large project's Save would fail
+      keepalive: !!body && leaving,
       headers: body ? { 'Content-Type': 'application/json' } : {},
       body: body ? JSON.stringify(body) : undefined
-    }).then(function (r) {
+    };
+    var timer = null;
+    if (method === 'GET' && window.AbortController) { // a read that is never answered must not hold the page up
+      var stop = new AbortController();
+      options.signal = stop.signal;
+      timer = setTimeout(function () { stop.abort(); }, 20000);
+    }
+    return fetch(api + (query || ''), options).then(function (r) {
       return r.text().then(function (t) {
         var j = null;
         try { j = JSON.parse(t); } catch (e) { /* a login page or PHP error, not JSON */ }
@@ -589,6 +660,9 @@
         if (!j.ok && !j.stale) throw new Error(j.error || 'server error');
         return j;
       });
+    }).then(function (j) { clearTimeout(timer); return j; }, function (err) {
+      clearTimeout(timer);
+      throw (err && err.name === 'AbortError') ? new Error('the portal did not answer') : err;
     });
   }
 
@@ -598,17 +672,26 @@
     if (!hasWork(s) && !s.onPortal) return; // nothing to keep, nothing to remove
     if (pushTimers[s.key]) { clearTimeout(pushTimers[s.key]); quiet = quiet && pushQuiet[s.key]; } // an edit already waiting stays loud
     pushQuiet[s.key] = !!quiet;
+    pushJobs[s.key] = job;
     pushTimers[s.key] = setTimeout(function () {
-      delete pushTimers[s.key];
-      pushScan(s, pushQuiet[s.key]);
+      var forJob = pushJobs[s.key];
+      delete pushTimers[s.key]; delete pushJobs[s.key];
+      pushScan(s, pushQuiet[s.key], forJob);
     }, 700);
   }
 
-  /** Save one scan to the open project. Resolves true when the portal has it. */
-  function pushScan(s, quiet) {
-    var sentJob = job, wasOnPortal = !!s.onPortal;
+  /** Save one scan to the open project, or to `forJob` for a save that was queued
+   *  while that project was open. Resolves true when the portal has it. */
+  function pushScan(s, quiet, forJob) {
+    var sentJob = (typeof forJob === 'string' && forJob) || job, wasOnPortal = !!s.onPortal;
+    var record = scanRecord(s), copyKey = 'scan:' + sentJob + '|' + s.key;
     if (!quiet) setSync('Saving…');
-    return apiCall('POST', '', { job: sentJob, key: s.key, record: scanRecord(s) }).then(function (j) {
+    return apiCall('POST', '', { job: sentJob, key: s.key, record: record }).then(function (j) {
+      if (!j.stale) {
+        // the portal has it now, so the browser copy can go, unless the scan was edited again meanwhile
+        var copy = storeGet(copyKey);
+        if (copy && (copy.updated || 0) === (record.updated || 0)) storeDel(copyKey);
+      }
       if (sentJob !== job) return true;
       if (j.stale && j.record) {
         applyRecord(s, j.record);
@@ -669,7 +752,6 @@
 
   function fillScan(s, rec) {
     s.picks = (rec.picks || []).map(function (p) { return { trace: p.trace, row: p.row }; });
-    if (s.data) s.picks = s.picks.filter(function (p) { return p.trace < s.nt && p.row < s.nr; });
     if (rec.eps) s.eps = rec.eps;
     s.place = rec.place || null;
     if (!s.dxM) s.dxM = rec.dxM || null;
@@ -682,7 +764,8 @@
   /** Replace a scan's picks, dielectric and position with a saved record. */
   function applyRecord(s, rec) {
     fillScan(s, rec);
-    storeSet(localKey(s.key), scanRecord(s));
+    if (!s.dzt) s.pin = pinOf(rec); // a listed scan with no file follows the portal on which file has claimed it
+    storeDel(localKey(s.key)); // it is on the portal: no browser copy is kept
     if (s === current) {
       selected = -1;
       el.eps.value = s.eps;
@@ -698,13 +781,16 @@
   }
 
   function sortScans() {
-    scans.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
+    scans.sort(function (a, b) {
+      var x = a.name.toLowerCase(), y = b.name.toLowerCase();
+      return x < y ? -1 : x > y ? 1 : 0; // same name: the order they were opened in
+    });
   }
 
   /** Empty the viewer: no scans, no image. */
   function resetSession() {
     scans = []; current = null; selected = -1; tiles = []; prof = null; hover = null;
-    lastTrace = null; pendingPick = null; specKey = ''; loadSeq++;
+    lastTrace = null; pendingPick = null; specKey = ''; loadSeq++; wantedScan = null;
     mapView.fit = true; mapHover = null; v3.fit = true;
     el.info.textContent = ''; el.readout.textContent = ''; el.eps.value = '';
     el.mapStatus.textContent = '';
@@ -724,8 +810,9 @@
       setSync('Project number: letters, numbers, spaces, dots and dashes only (40 at most).');
       return;
     }
-    var from = job;
-    return flushPending().then(function () {
+    var seq = ++openSeq;
+    var p = flushPending().then(function () {
+      if (seq !== openSeq) return; // another project was asked for meanwhile
       if (!next) {
         job = ''; settings.job = ''; el.job.value = ''; storeSet('settings', settings);
         resetSession();
@@ -734,34 +821,101 @@
       }
       setSync('Opening project ' + next + '…');
       return apiCall('GET', '?job=' + encodeURIComponent(next)).then(function (j) {
+        if (seq !== openSeq) return; // another project was asked for meanwhile: this answer is not used
+        var from = job; // read now, not when the request was made: another open may have finished in between
         var keep = from === '' || from === next;
         job = next; settings.job = next; el.job.value = next; storeSet('settings', settings);
         if (!keep) resetSession();
 
-        var remote = j.scans || {}, seen = {}, carried = 0;
+        var remote = j.scans || {}, seen = {}, carried = 0, clash = [], claimed = [], apart = [];
+        function worked(r) { return !!r && ((r.picks || []).length > 0 || !!r.place); }
+        function newer(a, b) { return ((a && a.updated) || 0) > ((b && b.updated) || 0); }
+        function setApart(name) { if (apart.indexOf(name) < 0) apart.push(name); }
+        function carry(s) {
+          if (!s.updated) s.updated = Date.now();
+          storeSet(localKey(s.key), scanRecord(s));
+          // it is the project's now: left in the no-project copy it could turn up again on another job's scan
+          if (from === '') storeDel('scan:' + s.cameAs);
+          queuePush(s); carried++;
+        }
+
+        var openFiles = {};
+        scans.forEach(function (s) { if (s.dzt && s.plain) openFiles[s.plain] = (openFiles[s.plain] || 0) + 1; });
         scans.forEach(function (s) {
-          var rec = remote[s.key];
+          var fp = (s.dzt && s.dzt.gprvFp) || '';
+          s.cameAs = s.key; // the key its no-project browser copy is under
+          if (fp && from === '') {
+            // A scan opened with no project finds its work in the project. Its own record is the one
+            // under its full key, or one under the plain name|size key that carries its fingerprint
+            // (on the portal, or in a browser copy that never reached it). Work under the plain key
+            // that carries none (saved before fingerprints) is claimed by a file only when it is the
+            // one open file of that name and size and has no saved work of its own.
+            var plain = s.plain, full = fileKey(s.name, s.dzt), target = s.key;
+            var old = remote[plain] || null, oldCopy = storeGet(localKey(plain));
+            var oldAny = !!old || worked(oldCopy), oldPin = pinOf(old) || pinOf(oldCopy);
+            if (remote[full] || worked(storeGet(localKey(full)))) { target = full; if (oldAny && !oldPin) setApart(s.name); }
+            else if (oldAny && oldPin === fp) target = plain;
+            else if (oldAny && !oldPin && !seen[plain] && openFiles[plain] === 1 && utf8(plain).length <= 150) { target = plain; claimed.push(s); }
+            else if (oldAny) { target = full; if (!oldPin) setApart(s.name); }
+            s.key = target;
+            s.pin = target === plain && plain !== full ? fp : '';
+          }
+          var rec = remote[s.key] || null;
+          if (!s.dzt && rec) s.pin = pinOf(rec);
           seen[s.key] = true;
           s.onPortal = !!rec;
-          if (rec && (rec.updated || 0) > (s.updated || 0)) applyRecord(s, rec);
-          else if (hasWork(s) && (!rec || (s.updated || 0) > (rec.updated || 0))) {
-            if (!s.updated) s.updated = Date.now();
-            storeSet(localKey(s.key), scanRecord(s));
-            queuePush(s); carried++;
+
+          if (from !== '') {
+            // the same project opened again: the newer of what is listed and what the portal has
+            if (rec && newer(rec, s)) applyRecord(s, rec);
+            else if (hasWork(s) && (!rec || newer(s, rec))) carry(s);
+            else if (rec && newer(s, rec)) { storeSet(localKey(s.key), scanRecord(s)); queuePush(s); } // a removal still to be sent
+            else if (rec) storeDel(localKey(s.key)); // same as the portal's: a leftover browser copy can go
+            return;
           }
+
+          // Opened with no project. `mine` is the project's own latest version of this scan: the copy
+          // kept in this browser when a save never reached the portal, otherwise the portal's record.
+          var local = storeGet(localKey(s.key));
+          var mine = local && (!rec || newer(local, rec)) ? local : rec;
+          function takeMine() {
+            if (mine === local) {
+              fillScan(s, local);
+              if (s === current) { selected = -1; el.eps.value = s.eps; }
+              if (hasWork(s) || rec) queuePush(s); // it is still to be sent
+              else storeDel(localKey(s.key));
+            } else applyRecord(s, rec);
+            storeDel('scan:' + s.cameAs); // what was done with no project open goes with the choice
+          }
+          if (!mine) { if (hasWork(s)) carry(s); }
+          else if (!hasWork(s)) takeMine(); // nothing here to set against it: an untouched or emptied scan never wipes saved work
+          else if (sameWork(scanRecord(s), mine)) takeMine();
+          else if (worked(mine)) clash.push({ s: s, keep: takeMine }); // work on both sides: ask
+          else if (newer(s, mine)) carry(s); // the project's side is an emptied scan, older than this work
+          else takeMine();
         });
+        if (clash.length) {
+          var names = clash.slice(0, 4).map(function (c) { return c.s.name; }).join(', ') + (clash.length > 4 ? ', …' : '');
+          var keepSaved = window.confirm('Project ' + next + ' already has picks or positions for ' + plural(clash.length, 'scan') +
+            ' worked on here with no project open (' + names + ').\n\n' +
+            'OK: keep the project\'s. What was done here on ' + (clash.length === 1 ? 'that scan' : 'those scans') + ' is dropped.\n' +
+            'Cancel: replace the project\'s with what was done here.');
+          clash.forEach(function (c) { if (keepSaved) c.keep(); else carry(c.s); });
+        }
+        // a record just claimed gets its file's fingerprint written to the portal, if nothing else is about to save it
+        claimed.forEach(function (s) { if (hasWork(s) && s.onPortal && !pushTimers[s.key]) queuePush(s, true); });
         // saved scans whose files are not open on this computer
         var missing = 0, picks = 0;
         Object.keys(remote).forEach(function (key) {
           if (seen[key]) return;
           var rec = remote[key], local = storeGet(localKey(key));
           var s = {
-            name: rec.name || key.split('|')[0], key: key, dzt: null, dzx: null, picks: [],
+            name: plainName(rec.name) || key.split('|')[0], key: key, pin: pinOf(rec), dzt: null, dzx: null, picks: [],
             eps: null, dxM: null, dtNs: null, nt: null, place: null, updated: 0,
             data: null, undo: [], onPortal: true
           };
           scans.push(s);
-          if (local && (local.updated || 0) > (rec.updated || 0)) { fillScan(s, local); queuePush(s); }
+          if (local && (local.updated || 0) > (rec.updated || 0)) { fillScan(s, local); s.pin = pinOf(local) || s.pin; queuePush(s); }
           else applyRecord(s, rec);
           missing++;
         });
@@ -778,13 +932,19 @@
           if (missing) msg += ' Open the .DZT files to see the radargrams; the Map tab and exports work without them.';
         }
         if (carried) msg += ' Saving ' + plural(carried, 'scan') + ' from this session…';
+        if (apart.length) msg += ' ' + apartNote(apart);
         setSync(msg);
         listProjects();
       }).catch(function (err) {
+        if (seq !== openSeq) return;
         el.job.value = job;
         setSync('Could not open project ' + next + ' (' + err.message + '). Nothing was changed.');
       });
     });
+    opening = p;
+    function settled() { if (opening === p) opening = null; }
+    p.then(settled, settled);
+    return p;
   }
 
   /** Save button: write every scan with work, and the settings, now. */
@@ -804,7 +964,7 @@
       if (!s.updated) { s.updated = Date.now(); storeSet(localKey(s.key), scanRecord(s)); }
       picks += s.picks.length;
     });
-    Promise.all(list.map(pushScan).concat([pushSettings()])).then(function (res) {
+    Promise.all(list.map(function (s) { return pushScan(s); }).concat([pushSettings()])).then(function (res) {
       if (sent !== job) return;
       if (res.every(Boolean)) {
         var kept = list.filter(hasWork).length;
@@ -846,52 +1006,397 @@
 
   // ---------------------------------------------------------------- file list
 
+  // A scan is known by its file name, its size and a fingerprint of its content.
+  // Name and size alone are not enough: GSSI starts again at File____001 in
+  // every project folder, and scans of the same length are the same size, so two
+  // different scans of one job would be taken for the same scan and share picks.
+
+  function hashHex(bytes) {
+    var h1 = 0xdeadbeef, h2 = 0x41c6ce57, i, c;
+    for (i = 0; i < bytes.length; i++) {
+      c = bytes[i];
+      h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return ('0000000' + (h2 >>> 0).toString(16)).slice(-8) + ('0000000' + (h1 >>> 0).toString(16)).slice(-8);
+  }
+
+  /** Work out a scan file's fingerprint (kept on the File as gprvFp): a hash of
+   *  the recorded samples themselves, taken from its first traces, its last
+   *  ones and six places spread through the rest. Two scans get the same
+   *  fingerprint only if those samples are identical, number for number; two
+   *  stretches of wall that merely look alike never do. The header is left out,
+   *  so a header edited in other software does not make it a different scan. */
+  function fingerprint(f) {
+    if (f.gprvFp !== undefined) return Promise.resolve();
+    var start = f.size > 8192 ? 4096 : 0, head = 16384, tail = 4096;
+    var parts = [f.slice(start, start + head)], middle = f.size - start - head - tail, i;
+    if (middle > 0) {
+      for (i = 1; i <= 6; i++) {
+        var at = start + head + Math.floor(middle * i / 7);
+        parts.push(f.slice(at, Math.min(at + 2048, f.size - tail)));
+      }
+      parts.push(f.slice(f.size - tail));
+    } else if (f.size > start + head) parts.push(f.slice(start + head));
+    return new Blob(parts).arrayBuffer().then(function (buf) {
+      f.gprvFp = hashHex(new Uint8Array(buf));
+    }).catch(function () { f.gprvFp = ''; }); // unreadable: it is not opened
+  }
+
+  /** The folder a chosen file came from, as far as the browser tells ('' when it does not). */
+  function folderOf(file) { return String((file && file.webkitRelativePath) || '').replace(/[^\/]*$/, ''); }
+  function recHasWork(r) { return !!r && ((r.picks || []).length > 0 || !!r.place); }
+
+  /** Fingerprint the scan files of a selection. Resolves with the files as an array. */
+  function identify(fileList) {
+    var files = Array.prototype.slice.call(fileList);
+    return Promise.all(files.filter(function (f) { return /\.dzt$/i.test(f.name); }).map(fingerprint))
+      .then(function () { return files; });
+  }
+
+  function utf8(text) { return new TextEncoder().encode(text); }
+
+  function fileKey(name, f) {
+    var tail = '|' + f.size + (f.gprvFp ? '|' + f.gprvFp : '');
+    // the portal takes keys of up to 150 bytes: a very long name is cut and marked with a hash of the whole name
+    if (f.gprvFp && utf8(name + tail).length > 150) {
+      var mark = '~' + hashHex(utf8(name)).slice(0, 8), cut = name.length;
+      while (cut > 0 && utf8(name.slice(0, cut) + mark + tail).length > 150) cut--;
+      name = name.slice(0, cut) + mark;
+    }
+    return name + tail;
+  }
+
+  // Work saved before fingerprints is under a plain name|size key. It is not moved: the first
+  // file it is given to "claims" it, and from then on the record carries that file's
+  // fingerprint at the end of its name (" |" + fingerprint), so another file of the same name
+  // and size can never be taken for it. A claimed record keeps its plain key.
+  var PIN_RE = / \|([0-9a-f]{16})$/;
+  function pinOf(rec) { var m = rec && PIN_RE.exec(String(rec.name || '')); return m ? m[1] : ''; }
+  function plainName(name) { return String(name || '').replace(PIN_RE, ''); }
+
+  /** Do two saved records hold the same picks and position? */
+  function sameWork(a, b) {
+    function sig(r) {
+      return JSON.stringify([(r.picks || []).map(function (q) { return [q.trace, q.row]; }),
+        r.place ? [r.place.xM, r.place.yM, r.place.dir] : null]);
+    }
+    return sig(a) === sig(b);
+  }
+
+  function apartNote(names) {
+    return 'Picks saved earlier for ' + names.slice(0, 3).join(', ') + (names.length > 3 ? ', …' : '') +
+      ' were not put on a scan here, because more than one scan of that name and size could be theirs. Nothing was removed. ' +
+      'They go to a scan that is opened on its own and has no picks of its own yet.';
+  }
+
+  /** Add scan files to the list. Call identify() on the selection first. */
   function addFiles(fileList) {
-    var dzx = {}, added = 0, attached = 0, mismatched = [], i, f, m;
+    var added = 0, attached = 0, mismatched = [], apart = [], unread = [], chosen = {}, i, f, m;
+    var dzxAt = {}, dzxNamed = {}, dzxUsed = [], dzxCount = 0;
+    var hasPicks = recHasWork;
+    scans.forEach(function (x) { x.fresh = false; }); // `fresh` marks the scans this call adds
     for (i = 0; i < fileList.length; i++) {
       f = fileList[i];
       m = /^(.*)\.dzx$/i.exec(f.name);
-      if (m) dzx[m[1].toLowerCase()] = f;
+      if (m) {
+        var n = m[1].toLowerCase(), at = folderOf(f).toLowerCase() + '|' + n;
+        dzxAt[at] = at in dzxAt ? null : f;       // two of one name in one place: cannot say which is which
+        dzxNamed[n] = n in dzxNamed ? null : f;
+        dzxCount++;
+      }
+      m = /^(.*)\.dzt$/i.exec(f.name);
+      if (m && f.gprvFp) { // the different scans chosen for each name and size (the same scan twice counts once)
+        var pk = m[1] + '|' + f.size;
+        (chosen[pk] = chosen[pk] || {})[f.gprvFp] = true;
+      }
     }
+    /** Give a scan the DZX that came with its file: the one from the same folder, else the only one of that name chosen. */
+    function pair(scan, file) {
+      var n = scan.name.toLowerCase(), x = dzxAt[folderOf(file).toLowerCase() + '|' + n] || dzxNamed[n];
+      if (x) { scan.dzx = x; scan.infoTried = false; dzxUsed.push(x); }
+    }
+    function listed(k) { return scans.filter(function (s) { return s.key === k; })[0]; }
+    function setApart(name) { if (apart.indexOf(name) < 0) apart.push(name); }
     for (i = 0; i < fileList.length; i++) {
       f = fileList[i];
       m = /^(.*)\.dzt$/i.exec(f.name);
       if (!m) continue;
-      var key = m[1] + '|' + f.size; // GSSI reuses File____001 in every project
-      var existing = scans.filter(function (s) { return s.key === key; })[0];
-      if (existing) { if (!existing.dzt) attached++; existing.dzt = f; existing.infoTried = false; continue; }
+      var fp = f.gprvFp || '';
+      if (!fp) { unread.push(m[1]); continue; } // without a fingerprint it could be taken for another scan of that name
+      var key = fileKey(m[1], f), plain = m[1] + '|' + f.size;
+      var ownCopy = storeGet(localKey(key)), hasOwn = hasPicks(ownCopy);
+      // Unclaimed earlier work goes to a file only when it is the one candidate: the only scan of
+      // that name and size chosen, none other open in the list, and no saved work of its own.
+      var sole = Object.keys(chosen[plain]).length === 1 && !hasOwn && utf8(plain).length <= 150 &&
+        !scans.some(function (x) { return x.dzt && x.plain === plain && x.dzt.gprvFp !== fp; });
+      var existing = listed(key);
+      if (!existing) {
+        var before = listed(plain);
+        if (before && before.pin === fp) existing = before;
+        else if (before && !before.pin && !before.dzt && sole) {
+          before.pin = fp; existing = before; // claimed: the fingerprint goes to the portal with the record
+          if (api && job && before.onPortal && !pushTimers[before.key]) queuePush(before, true);
+        }
+        else if (before && !before.pin && !before.dzt) setApart(m[1]);
+      }
+      if (existing) {
+        if (!existing.dzt) attached++;
+        existing.dzt = f; existing.plain = plain; existing.infoTried = false;
+        pair(existing, f);
+        continue;
+      }
       var lower = m[1].toLowerCase();
-      if (scans.some(function (s) { return !s.dzt && s.onPortal && s.name.toLowerCase() === lower; })) mismatched.push(m[1]);
-      var saved = storeGet(localKey(key)) || {};
+      if (mismatched.indexOf(m[1]) < 0 && scans.some(function (s) { return !s.dzt && (s.onPortal || hasWork(s)) && s.name.toLowerCase() === lower; })) mismatched.push(m[1]);
+      var saved = ownCopy, useKey = key, pin = '', claim = false;
+      if (!hasOwn && !listed(plain)) { // a browser copy under the plain key
+        var earlier = storeGet(localKey(plain)), mark = pinOf(earlier);
+        if (earlier && mark === fp) { saved = earlier; useKey = plain; pin = fp; }
+        else if (earlier && !mark && sole) { saved = earlier; useKey = plain; pin = fp; claim = true; }
+        else if (earlier && !mark && hasPicks(earlier)) setApart(m[1]);
+        if (useKey === plain && ownCopy) storeDel(localKey(key)); // an empty copy of its own gives way to it
+      }
+      saved = saved || {};
       var fresh = {
-        name: m[1], key: key, dzt: f, dzx: null,
+        name: m[1], key: useKey, plain: plain, pin: pin, dzt: f, dzx: null,
         picks: (saved.picks || []).map(function (p) { return { trace: p.trace, row: p.row }; }),
         eps: saved.eps || null, dxM: saved.dxM || null, dtNs: saved.dtNs || null,
         nt: saved.nt || null, place: saved.place || null, updated: saved.updated || 0,
-        data: null, undo: [], onPortal: false
+        data: null, undo: [], onPortal: false, fresh: true
       };
       scans.push(fresh);
+      pair(fresh, f);
+      if (claim) storeSet(localKey(useKey), scanRecord(fresh)); // the copy now carries the fingerprint
       if (hasWork(fresh) && fresh.updated) queuePush(fresh); // kept in this browser but never reached the portal
       added++;
     }
-    scans.forEach(function (s) {
-      var x = dzx[s.name.toLowerCase()];
-      if (x) { s.dzx = x; s.infoTried = false; }
+    // a DZX chosen without its scan goes to the listed scan of that name, when only one has that name
+    Object.keys(dzxNamed).forEach(function (n) {
+      var x = dzxNamed[n];
+      if (!x || dzxUsed.indexOf(x) >= 0) return;
+      var same = scans.filter(function (s) { return s.name.toLowerCase() === n; });
+      if (same.length === 1) { same[0].dzx = x; same[0].infoTried = false; }
     });
     sortScans();
     renderScanList();
     if (tab === 'map') { renderPlaceTable(); drawMap(); }
     v3Refresh();
     ensureScanInfo();
-    if (!added && !attached && !Object.keys(dzx).length) setStatus('No .DZT files in that selection.');
+    if (!added && !attached && !dzxCount && !unread.length) setStatus('No .DZT files in that selection.');
     else if (!current || !current.data) {
       var first = scans.filter(function (s) { return s.dzt; })[0];
       if (first) selectScan(first);
     }
+    var notes = [];
+    mismatched = mismatched.filter(function (name) { return apart.indexOf(name) < 0; }); // the fuller note covers those
     if (mismatched.length) {
-      setSync(mismatched.slice(0, 3).join(', ') + (mismatched.length > 3 ? ', …' : '') +
-        ': a scan with this name is saved in the project, but the file opened here is a different size, so it is listed separately and the saved picks were not put on it.');
+      notes.push(mismatched.slice(0, 3).join(', ') + (mismatched.length > 3 ? ', …' : '') +
+        ': a scan with this name already has picks or a position here, but the file just opened is not the same scan (its size or content differs), ' +
+        'so it is listed separately and those picks were not put on it.');
     }
+    if (apart.length) notes.push(apartNote(apart));
+    if (unread.length) notes.push(unread.slice(0, 3).join(', ') + (unread.length > 3 ? ', …' : '') + ' could not be read and ' + (unread.length === 1 ? 'was' : 'were') + ' not opened.');
+    if (notes.length) {
+      if (api && job) setSync(notes.join(' '));
+      else { loadNote = notes.join(' '); setStatus(loadNote); } // shown again once the first scan has loaded
+    }
+    resolveTwins();
+  }
+
+  // ------------------------------------------------- two open scans of one name
+  // A name that turns up twice nearly always means a scan from another project
+  // or folder has been opened by mistake. Only one open scan of a name stays in
+  // the list: the user is shown both radargrams and keeps one. The other is
+  // only taken off the list. Its file is untouched and its picks stay saved.
+
+  /** Groups of listed scans with a file open that share a name. */
+  function twinGroups() {
+    var by = {}, out = [];
+    scans.forEach(function (x) {
+      if (!x.dzt) return;
+      var n = x.name.toLowerCase();
+      (by[n] = by[n] || []).push(x);
+    });
+    Object.keys(by).forEach(function (n) { if (by[n].length > 1) out.push(by[n]); });
+    return out;
+  }
+
+  function dropFromList(x) {
+    scans = scans.filter(function (y) { return y !== x; });
+    x.data = null; x.A = null;
+    if (wantedScan === x) wantedScan = null;
+    if (x === current) {
+      current = null; selected = -1; tiles = []; prof = null; hover = null; loadSeq++;
+      el.info.textContent = ''; el.readout.textContent = '';
+    }
+  }
+
+  /** A small picture of a scan, with the display settings in use, and its picks. */
+  function drawPreview(canvas, P, picks) {
+    var W = canvas.width, H = canvas.height, ctx = canvas.getContext('2d');
+    var img = ctx.createImageData(W, H), px = new Uint32Array(img.data.buffer), vals = new Float32Array(W * H);
+    var x, y, r, t, g, v, sum = 0, sq = 0, sign = settings.invert ? -1 : 1;
+    for (y = 0; y < H; y++) {
+      r = Math.min(P.nr - 1, Math.floor(y * P.nr / H));
+      g = sign * Math.exp(settings.depthGain * (P.nr > 1 ? r / (P.nr - 1) : 0));
+      for (x = 0; x < W; x++) {
+        t = Math.min(P.nt - 1, Math.floor(x * P.nt / W));
+        v = P.data[r * P.nt + t] * g;
+        vals[y * W + x] = v; sum += v; sq += v * v;
+      }
+    }
+    var mean = sum / (W * H), std = Math.sqrt(Math.max(0, sq / (W * H) - mean * mean)) || 1;
+    var lo = mean - settings.contrast * std, scale = 255 / (2 * settings.contrast * std), lut = buildLUT(settings.colormap), i;
+    for (i = 0; i < vals.length; i++) {
+      v = ((vals[i] - lo) * scale) | 0;
+      px[i] = lut[v < 0 ? 0 : v > 255 ? 255 : v];
+    }
+    ctx.putImageData(img, 0, 0);
+    (picks || []).forEach(function (q) {
+      ctx.beginPath(); ctx.arc((q.trace + 0.5) * W / P.nt, (q.row + 0.5) * H / P.nr, 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#19d3da'; ctx.fill(); ctx.lineWidth = 1; ctx.strokeStyle = '#102030'; ctx.stroke();
+    });
+  }
+
+  /** Show two scans of one name side by side and let the user keep one.
+   *  Resolves { keep: 'a' | 'b', all: true when the same is wanted for the other names }. */
+  function chooseTwin(a, b, more) {
+    return new Promise(function (resolve) {
+      function make(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text) e.textContent = text;
+        return e;
+      }
+      var box = make('div', 'gprv-twin'), panel = make('div', 'gprv-twin-box'), title = make('h2', '', 'Two different scans are both named ' + a.name);
+      box.setAttribute('role', 'dialog'); box.setAttribute('aria-modal', 'true'); box.setAttribute('aria-labelledby', 'gprv-twinTitle');
+      title.id = 'gprv-twinTitle';
+      panel.appendChild(title);
+      panel.appendChild(make('p', '', 'Only one scan of a name is kept in the list, because the same name twice usually means a scan from another ' +
+        'project or folder. Look at both and keep the one that belongs here. The other is only taken off the list: nothing is deleted from ' +
+        'your folders, and any picks on it stay saved.'));
+      var both = make('div', 'gprv-twin-pair'), buttons = [];
+      [[a, 'a'], [b, 'b']].forEach(function (side) {
+        var x = side[0], col = make('section', 'gprv-twin-side'), folder = folderOf(x.dzt).replace(/\/$/, '');
+        var heading = a.fresh === b.fresh ? (folder ? 'From ' + folder : (side[1] === 'a' ? 'First' : 'Second')) : (x.fresh ? 'Just opened' : 'Already in the list');
+        col.appendChild(make('h3', '', heading));
+        var canvas = make('canvas');
+        canvas.width = 560; canvas.height = 230;
+        col.appendChild(canvas);
+        var shape = make('p', 'gprv-hint', 'Reading…');
+        col.appendChild(shape);
+        col.appendChild(make('p', 'gprv-hint', (folder && a.fresh !== b.fresh ? 'Folder: ' + folder + '. ' : '') +
+          (x.dzt.size / 1048576).toFixed(2) + ' MB, last changed ' + new Date(x.dzt.lastModified).toLocaleDateString() + '.'));
+        col.appendChild(make('p', 'gprv-twin-picks', x.picks.length || x.place
+          ? plural(x.picks.length, 'pick') + (x.place ? ' and a map position' : '') + (api && job && x.onPortal ? ' saved in project ' + job : ' on it') + '.'
+          : 'No picks on it.'));
+        var keep = make('button', 'gprv-primary', 'Keep this one');
+        keep.type = 'button';
+        keep.setAttribute('data-keep', side[1]);
+        keep.addEventListener('click', function () { done(side[1]); });
+        buttons.push(keep);
+        col.appendChild(keep);
+        both.appendChild(col);
+        x.dzt.arrayBuffer().then(function (buf) {
+          var P = parseDZT(buf);
+          drawPreview(canvas, P, x.picks);
+          shape.textContent = P.nt + ' traces × ' + P.nr + ' samples';
+        }).catch(function () { shape.textContent = 'This file could not be read.'; });
+      });
+      panel.appendChild(both);
+      var same = null;
+      if (more > 0) {
+        var label = make('label', 'gprv-twin-all');
+        same = make('input');
+        same.type = 'checkbox';
+        label.appendChild(same);
+        label.appendChild(document.createTextNode(' Do the same for the ' + plural(more, 'other name') + ' that ' + (more === 1 ? 'has' : 'have') + ' two scans (' +
+          (a.fresh !== b.fresh ? 'keep the one on the same side each time' : 'keep the scans from the same folder') + ')'));
+        panel.appendChild(label);
+      }
+      box.appendChild(panel);
+      function onKey(e) {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done('a'); } // Escape keeps the first one
+      }
+      function done(which) {
+        document.removeEventListener('keydown', onKey, true);
+        box.remove();
+        resolve({ keep: which, all: !!(same && same.checked) });
+      }
+      document.addEventListener('keydown', onKey, true);
+      el.root.appendChild(box);
+      buttons[0].focus();
+    });
+  }
+
+  var twinBusy = false;
+  /** Ask about each name that two open scans share, one at a time, until none is left. */
+  function resolveTwins() {
+    if (twinBusy) return;
+    var groups = twinGroups();
+    if (!groups.length) { settleOldWork(); return; }
+    var g = groups[0].slice().sort(function (x, y) { return (x.fresh ? 1 : 0) - (y.fresh ? 1 : 0); }), a = g[0], b = g[1];
+    twinBusy = true;
+    chooseTwin(a, b, groups.length - 1).then(function (res) {
+      twinBusy = false;
+      if (scans.indexOf(a) < 0 || scans.indexOf(b) < 0) { resolveTwins(); return; } // the list was replaced meanwhile
+      var keep = res.keep === 'b' ? b : a, gone = [keep === a ? b : a];
+      dropFromList(gone[0]);
+      if (res.all) {
+        // the same choice for the other names: the listed scan or the newly opened one; when both were
+        // just opened, the one from the kept scan's folder
+        var mixed = a.fresh !== b.fresh, folder = folderOf(keep.dzt).toLowerCase();
+        twinGroups().forEach(function (grp) {
+          var k = mixed ? grp.filter(function (x) { return x.fresh === keep.fresh; })
+            : grp.filter(function (x) { return folderOf(x.dzt).toLowerCase() === folder; });
+          if (k.length !== 1) return; // cannot tell which: it is asked about on its own
+          grp.forEach(function (x) { if (x !== k[0]) { dropFromList(x); gone.push(x); } });
+        });
+      }
+      var withWork = gone.filter(hasWork).length;
+      var note = (gone.length === 1 ? 'The other ' + gone[0].name + ' was' : plural(gone.length, 'scan') + ' of a name already kept were') +
+        ' taken off the list. Nothing was deleted' + (withWork ? ', and the picks on ' + (withWork === 1 ? 'it' : plural(withWork, 'of them')) + ' stay saved' : '') + '.';
+      renderScanList(); renderPicks(); draw();
+      if (tab === 'map') { renderPlaceTable(); drawMap(); }
+      v3Refresh();
+      if (api && job) setSync(note);
+      if (!current) { if (!(api && job)) loadNote = note; selectScan(keep); }
+      else if (!(api && job)) setStatus(note);
+      resolveTwins();
+    });
+  }
+
+  /** Once each name has one open scan, work saved before fingerprints that was held back because
+   *  two scans could have been its owner goes to the one that is left, if that has no picks of its own. */
+  function settleOldWork() {
+    var changed = false;
+    scans.slice().forEach(function (x) {
+      if (!x.dzt || x.key === x.plain || hasWork(x) || utf8(x.plain).length > 150) return;
+      if (scans.some(function (y) { return y !== x && y.dzt && y.plain === x.plain; })) return;
+      var fp = x.dzt.gprvFp, before = scans.filter(function (y) { return y.key === x.plain && !y.dzt && !y.pin; })[0];
+      if (before) { // a saved scan listed without a file: it gets this file
+        before.dzt = x.dzt; before.dzx = x.dzx; before.plain = x.plain; before.pin = fp; before.infoTried = false;
+        var shown = x === current;
+        dropFromList(x);
+        storeDel(localKey(x.key));
+        if (api && job && before.onPortal && !pushTimers[before.key]) queuePush(before, true);
+        if (shown) selectScan(before);
+        changed = true;
+        return;
+      }
+      if (scans.some(function (y) { return y !== x && y.key === x.plain; })) return;
+      var earlier = storeGet(localKey(x.plain));
+      if (!earlier || pinOf(earlier) || !recHasWork(earlier)) return;
+      storeDel(localKey(x.key)); // a browser copy under the plain key: this scan takes it
+      x.key = x.plain; x.pin = fp;
+      fillScan(x, earlier);
+      storeSet(localKey(x.key), scanRecord(x));
+      if (x.updated) queuePush(x);
+      if (x === current) { selected = -1; el.eps.value = x.eps; renderPicks(); draw(); }
+      changed = true;
+    });
+    if (changed) { renderScanList(); if (tab === 'map') { renderPlaceTable(); drawMap(); } v3Refresh(); }
   }
 
   /** "Open folder…": the folder's scans take the place of the list instead of
@@ -899,34 +1404,81 @@
    *  - No project open: the list is emptied, then the folder is added.
    *  - A project open and the folder holds some of its saved scans (or the
    *    project has nothing saved yet): the project's scans stay, scans left
-   *    over from an earlier folder with no work on them go.
+   *    over from an earlier folder with no work on them go, and the scan that
+   *    was showing is shown again.
    *  - A project open and the folder holds none of its saved scans: it is
-   *    another project's folder. The open project is closed first (its work is
-   *    saved), so picks made next cannot land under the wrong project number. */
+   *    another job's folder. See openOtherJobFolder(). */
   function openFolder(files) {
     var keys = {}, count = 0, i, m;
     for (i = 0; i < files.length; i++) {
       m = /^(.*)\.dzt$/i.exec(files[i].name);
-      if (m) { keys[m[1] + '|' + files[i].size] = true; count++; }
+      if (m) {
+        keys[fileKey(m[1], files[i])] = true; keys[m[1] + '|' + files[i].size] = true;
+        keys[m[1] + '|' + files[i].size + ' ' + (files[i].gprvFp || '')] = true; // a claimed record and its file
+        count++;
+      }
     }
     if (!count) { setStatus('No .DZT files in that folder. The open scans were left as they are.'); return; }
-    if (!(api && job)) { resetSession(); addFiles(files); return; }
-
-    var kept = scans.filter(function (s) { return hasWork(s) || s.onPortal; });
-    if (kept.length && !kept.some(function (s) { return keys[s.key]; })) {
-      var closed = job;
-      openProject('').then(function () {
-        addFiles(files);
-        setSync('Project ' + closed + ' was closed, because this folder has none of its saved scans. ' +
-          'Enter the project number for these scans to save them to the portal. ' +
-          'If they do belong to ' + closed + ', open it again and they are added to it.');
-      });
+    if (!(api && job)) {
+      var stuck = scans.filter(function (s) { return s.unsaved && hasWork(s); });
+      if (stuck.length && !window.confirm('The picks on ' + plural(stuck.length, 'scan') + ' could not be saved in this browser ' +
+          '(storage blocked or full), so they exist on this page only. Opening another folder discards them.\n\n' +
+          'OK: open the folder anyway.\nCancel: stay here, to export the picks first.')) return;
+      resetSession(); addFiles(files);
       return;
     }
+
+    var kept = scans.filter(function (s) { return hasWork(s) || s.onPortal; });
+    if (kept.length && !kept.some(function (s) { return keys[s.pin ? s.key + ' ' + s.pin : s.key]; })) { openOtherJobFolder(files, kept); return; }
+
+    var was = current, sel = selected; // the project's own folder, again or more of it: keep the user's place
     resetSession();
     kept.forEach(function (s) { s.data = null; s.A = null; });
     scans = kept;
     addFiles(files);
+    var again = was ? scans.filter(function (s) { return s.key === was.key && s.dzt; })[0] : null;
+    if (again) {
+      if (sel >= 0) pendingPick = { key: again.key, index: sel };
+      selectScan(again);
+    }
+  }
+
+  /** A folder with none of the open project's saved scans is another job's.
+   *  Nothing is done without asking. On OK the project is first saved in full,
+   *  and closed only if every save reached the portal; then the folder opens
+   *  with no project, so nothing can be saved under the wrong project number. */
+  function openOtherJobFolder(files, kept) {
+    var closing = job;
+    if (!window.confirm('This folder has none of the scans saved in project ' + closing + '.\n\n' +
+        'OK: close project ' + closing + ' and open this folder as another job.\n' +
+        'Cancel: leave project ' + closing + ' open as it is. To add scans to it from another folder, use "Open scans…".')) {
+      setSync('Folder not opened: it has none of the scans saved in project ' + closing +
+        '. To add scans to this project from another folder, use "Open scans…".');
+      return;
+    }
+    var work = kept.filter(hasWork);
+    work.forEach(function (s) { if (pushTimers[s.key]) { clearTimeout(pushTimers[s.key]); delete pushTimers[s.key]; } });
+    setSync('Saving project ' + closing + ' before closing it…');
+    var p = Promise.all(work.map(function (s) { return pushScan(s, true); })).then(function (res) {
+      if (job !== closing) { // the project was closed or changed while it was being saved
+        if (!job) setSync('Project ' + closing + ' was closed. The folder was not opened; choose it again.');
+        return;
+      }
+      if (!res.every(Boolean)) {
+        setSync('Project ' + closing + ' could not be saved to the portal, so it was left open and the folder was not opened. ' +
+          'The work is kept in this browser. Check the connection (or sign in to the portal again in another tab), press Save, then open the folder again. ' +
+          '"Close project" closes it without saving to the portal.');
+        return;
+      }
+      return openProject('').then(function () {
+        addFiles(files);
+        setSync('Project ' + closing + ' was saved and closed. Enter the project number for these scans before picking: ' +
+          'picks already saved for them appear once their project is open.');
+      });
+    });
+    opening = p;
+    function settled() { if (opening === p) opening = null; }
+    p.then(settled, settled);
   }
 
   function renderScanList() {
@@ -949,6 +1501,7 @@
   }
 
   function selectScan(s) {
+    wantedScan = s;
     if (!s.dzt) {
       setStatus(s.name + ' is saved in this project, but its file is not open here. Use "Open scans…" and choose ' + s.name + '.DZT to view it.');
       return;
@@ -969,7 +1522,7 @@
       s.dtNs = meta.effective_rhf_rng / Math.max(s.nr - 1, 1);
       s.fileEps = meta.dielectric > 0 ? meta.dielectric : null;
       if (!s.eps) s.eps = s.fileEps || settings.defaultEps;
-      s.picks = s.picks.filter(function (p) { return p.trace < s.nt && p.row < s.nr; });
+      var misfit = s.picks.filter(function (p) { return p.trace >= s.nt || p.row >= s.nr; }).length;
 
       current = s; selected = -1; hover = null; prof = null; lastTrace = null; s.A = null;
       el.eps.value = s.eps;
@@ -986,6 +1539,11 @@
       setStatus('');
       scheduleAnalysis();
       v3Refresh();
+      if (loadNote) { setStatus(loadNote); loadNote = ''; }
+      if (misfit) {
+        setStatus(plural(misfit, 'saved pick') + ' on ' + s.name + ' ' + (misfit === 1 ? 'lies' : 'lie') +
+          ' outside this scan, so this may not be the file they were made on. Nothing was removed.');
+      }
     }).catch(function (err) {
       if (seq !== loadSeq) return;
       setStatus('Could not read ' + s.name + ': ' + err.message);
@@ -1208,24 +1766,72 @@
     return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
   }
 
+  var analysisWorker = null, analysisBusy = false, analysisJob = 0, analysisDone = null, workerBroken = false;
+  var ANALYSIS_MSG = 'Computing analysis…';
+  /** Take the "computing" message off the status line, but leave any other message alone. */
+  function clearAnalysisStatus() { if (el.status.textContent === ANALYSIS_MSG) setStatus(''); }
+
+  /** Work out the current scan's analysis. It runs in a background worker, so
+   *  the page stays usable; the panel fills in when it is ready. Choosing
+   *  another scan meanwhile drops the unfinished one. Where a worker cannot be
+   *  started (a page opened straight from disk), it runs on the page instead. */
   function scheduleAnalysis() {
     var s = current;
-    if (!settings.analysis || !s || !s.data) return;
+    if (!settings.analysis) { // switched off: drop a calculation that is still running
+      analysisJob++;
+      if (analysisWorker && analysisBusy) { analysisWorker.terminate(); analysisWorker = null; analysisBusy = false; }
+      clearAnalysisStatus();
+      return;
+    }
+    if (!s || !s.data) return;
     if (s.A) { updateProfile(); return; }
-    setStatus('Computing analysis…');
-    setTimeout(function () {
-      if (current !== s || !s.data || !settings.analysis) return;
-      if (!s.A) {
-        s.A = prepareAnalysis(s.data, s.nr, s.nt);
-        // frequency axis of the spectrum plot: from the scan's own content
-        var nyq = 0.5 / s.dtNs;
-        var sp = bandSpectrum(s.A, s.A.nt2 >> 1, 0, s.nr - 1, 32, s.dtNs);
-        var c = spectralMoments(sp.power, sp.dfGhz, 0, nyq).centroid;
-        s.A.fmax = Math.min(nyq, c > 0 ? niceCeil(2.5 * c) : nyq);
-      }
-      setStatus('');
+    setStatus(ANALYSIS_MSG);
+    var job = ++analysisJob;
+    function wanted() { return job === analysisJob && current === s && !!s.data && settings.analysis; }
+    function finish(A) {
+      if (!wanted()) return;
+      s.A = A;
+      clearAnalysisStatus();
       updateProfile();
-    }, 20);
+    }
+    function failed(why) {
+      if (wanted()) setStatus('The analysis of ' + s.name + ' could not be worked out (' + why + '). The scan itself is not affected.');
+    }
+    function onPage() {
+      setTimeout(function () {
+        if (!wanted()) return;
+        var A;
+        try { A = analyseScan(s.data, s.nr, s.nt, s.dtNs); } catch (err) { failed(err.message); return; }
+        finish(A);
+      }, 20);
+    }
+    if (analysisWorker && analysisBusy) { analysisWorker.terminate(); analysisWorker = null; analysisBusy = false; } // still on an earlier scan
+    if (workerBroken || !SCRIPT_URL || !window.Worker) { onPage(); return; }
+    try {
+      if (!analysisWorker) {
+        var w = analysisWorker = new Worker(SCRIPT_URL), answered = false;
+        w.onmessage = function (e) {
+          if (w !== analysisWorker) return;
+          answered = true; analysisBusy = false;
+          if (e.data && e.data.id === analysisJob && analysisDone) analysisDone(e.data.A || null, e.data.error || 'no result');
+        };
+        w.onerror = w.onmessageerror = function (e) {
+          if (e && e.preventDefault) e.preventDefault();
+          if (w !== analysisWorker) return;
+          analysisWorker = null; analysisBusy = false;
+          w.terminate();
+          // never answered = it could not start (blocked or not found): do it on the page from now on
+          if (!answered) workerBroken = true;
+          if (analysisDone) analysisDone(null, answered ? 'the background step stopped' : null);
+        };
+      }
+      analysisDone = function (A, why) { if (A) finish(A); else if (why) failed(why); else onPage(); };
+      analysisBusy = true;
+      analysisWorker.postMessage({ id: job, data: s.data, nr: s.nr, nt: s.nt, dtNs: s.dtNs });
+    } catch (err) {
+      workerBroken = true; analysisWorker = null; analysisBusy = false;
+      onPage();
+    }
   }
 
   function updateBandText() {
@@ -1655,7 +2261,10 @@
       if (e.key === 'Delete' || e.key === 'Backspace') { deleteSelected(); e.preventDefault(); }
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { undo(); e.preventDefault(); }
       else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        var i = scans.indexOf(current) + (e.key === 'ArrowDown' ? 1 : -1);
+        // step from the scan last asked for, so quick presses each move on one scan
+        // (and a project scan whose file is not open here can be stepped past)
+        var from = scans.indexOf(wantedScan) >= 0 ? wantedScan : current;
+        var i = scans.indexOf(from) + (e.key === 'ArrowDown' ? 1 : -1);
         if (i >= 0 && i < scans.length) selectScan(scans[i]);
         e.preventDefault();
       }
@@ -2020,11 +2629,10 @@
     var names = scans.map(function (s) { return s.name; });
     var pos, m;
     try { pos = readPositions(text); } catch (err) { el.mapStatus.textContent = err.message; return; }
-    m = matchPositions(pos, names);
-    var U = UNIT_M[settings.unit], byName = {};
-    scans.forEach(function (s) { if (!(s.name in byName)) byName[s.name] = s; });
+    m = matchPositions(pos, names, scans.map(function (s) { return !!s.dzt; }));
+    var U = UNIT_M[settings.unit];
     m.pairs.forEach(function (pair) {
-      var s = byName[pair[0]], rec = pair[1];
+      var s = scans[pair[2]], rec = pair[1];
       s.place = { xM: rec.x * U, yM: rec.y * U, dir: rec.dir };
       saveScan(s);
     });
@@ -2033,6 +2641,11 @@
     if (m.unmatchedRows.length) {
       msg += ' ' + m.unmatchedRows.length + ' row' + (m.unmatchedRows.length === 1 ? '' : 's') +
         ' matched no open scan (row ' + m.unmatchedRows.slice(0, 8).join(', ') + (m.unmatchedRows.length > 8 ? ', …' : '') + ').';
+    }
+    if (m.ambiguousRows.length) {
+      msg += ' ' + plural(m.ambiguousRows.length, 'row') + ' could be for more than one scan of the same name and ' +
+        (m.ambiguousRows.length === 1 ? 'was' : 'were') + ' left out (row ' + m.ambiguousRows.slice(0, 8).join(', ') +
+        (m.ambiguousRows.length > 8 ? ', …' : '') + '). Type those positions into the table.';
     }
     if (m.unplaced.length) msg += ' ' + m.unplaced.length + ' open scan' + (m.unplaced.length === 1 ? ' has' : 's have') + ' no row.';
     el.mapStatus.textContent = msg;
@@ -2317,7 +2930,7 @@
     ctx.lineCap = 'butt';
 
     // scan lines on the surface
-    var many = g.lines.length > 12, names = [];
+    var names = [];
     g.lines.forEach(function (l) {
       var a = P(l.x0, l.y0, 0), b = P(l.x1, l.y1, 0);
       var strong = l.s === current || l === v3.hoverLine || (v3.hover && v3.hover.s === l.s);
@@ -2328,24 +2941,29 @@
       ctx.beginPath(); ctx.arc(a.x, a.y, 2.5, 0, Math.PI * 2); ctx.fill();
       var dx = b.x - a.x, dy = b.y - a.y, len = Math.sqrt(dx * dx + dy * dy);
       if (len > 12) { dx /= len; dy /= len; } else { dx = 1; dy = 0; }
-      if (len > 12 && (!many || strong)) {
+      if (len > 12) {
         ctx.beginPath();
         ctx.moveTo(b.x + dx * 7, b.y + dy * 7);
         ctx.lineTo(b.x - dy * 3.5, b.y + dx * 3.5); ctx.lineTo(b.x + dy * 3.5, b.y - dx * 3.5);
         ctx.closePath(); ctx.fill();
       }
-      if (!many || strong) names.push({ text: l.s.name, strong: strong, color: color, x: a.x, y: a.y, dx: dx, dy: dy });
+      if (len > 70 || strong) names.push({ text: l.s.name, strong: strong, color: color, x: a.x, y: a.y, dx: dx, dy: dy });
       v3.segs.push({ l: l, ax: a.x, ay: a.y, bx: b.x, by: b.y });
     });
     // names sit just above the start of each line; one that would land on another is left out
     // (the current and hovered scans go first, so theirs always show)
-    var taken = [];
+    var taken = g.dom ? [{ x0: W - 162, x1: W, y0: 6, y1: 62 }] : []; // the cover legend
     names.sort(function (a, b) { return (b.strong ? 1 : 0) - (a.strong ? 1 : 0); });
     names.forEach(function (n) {
       var w = ctx.measureText(n.text).width, steep = Math.abs(n.dx) < 0.35;
       var x = steep ? n.x + 7 : n.x + n.dx * 8 - (n.dx < 0 ? w : 0), y = steep ? n.y + n.dy * 14 + 4 : n.y - 5;
-      var box = { x0: x - 3, x1: x + w + 3, y0: y - 12, y1: y + 2 };
-      if (taken.some(function (t) { return box.x0 < t.x1 && box.x1 > t.x0 && box.y0 < t.y1 && box.y1 > t.y0; })) return;
+      // first choice above the line (beside it for an upright line), second choice the other side
+      var spots = [[x, y], steep ? [n.x - 7 - w, y] : [x, n.y + 16]], k2, box = null;
+      for (k2 = 0; k2 < spots.length && !box; k2++) {
+        var c = { x0: spots[k2][0] - 3, x1: spots[k2][0] + w + 3, y0: spots[k2][1] - 12, y1: spots[k2][1] + 2 };
+        if (!taken.some(function (t) { return c.x0 < t.x1 && c.x1 > t.x0 && c.y0 < t.y1 && c.y1 > t.y0; })) { box = c; x = spots[k2][0]; y = spots[k2][1]; }
+      }
+      if (!box) return;
       taken.push(box);
       ctx.globalAlpha = n.strong ? 1 : 0.8; ctx.fillStyle = n.color; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
       ctx.fillText(n.text, x, y);
@@ -2410,6 +3028,11 @@
     }
 
     if (g.dom) drawCoverLegend(ctx, W - 150, 14, g.dom, col);
+    // the stretch factor is always on the picture, also with the grid off (the axis title carries it otherwise)
+    if (zs !== 1 && boxH >= 8 && !(settings.v3Grid && boxH >= 40)) {
+      ctx.fillStyle = col.muted; ctx.textAlign = 'right'; ctx.textBaseline = 'top'; ctx.font = '11px system-ui, sans-serif';
+      ctx.fillText('Depth drawn \u00d7' + zs, W - 12, g.dom ? 64 : 14);
+    }
 
     if (v3.hover) {
       for (i = 0; i < v3.hits.length; i++) {
@@ -2612,7 +3235,10 @@
 
   // --------------------------------------------------------------------- init
 
-  function setStatus(text) { el.status.textContent = text; }
+  function setStatus(text) {
+    el.status.textContent = text;
+    if (el.v3Status) el.v3Status.textContent = text; // the Scan tab's line is hidden while the 3D tab shows
+  }
 
   function saveSettings() {
     storeSet('settings', settings);
@@ -2631,7 +3257,7 @@
       'analysis', 'profile', 'smooth', 'smoothUnit', 'scanView', 'mapView', 'tabScan', 'tabMap',
       'placeBody', 'mapCanvas', 'mapWrap', 'mapReadout', 'mapSummary', 'mapStatus', 'posFile', 'posUnit',
       'job', 'proj', 'jobList', 'sync', 'tab3d', 'view3d', 'v3Wrap', 'v3Canvas', 'v3Readout', 'v3Summary', 'v3Z',
-      'v3Drops', 'v3Grid', 'v3Radar'].forEach(function (k) { el[k] = $('gprv-' + k); });
+      'v3Drops', 'v3Grid', 'v3Radar', 'v3Status'].forEach(function (k) { el[k] = $('gprv-' + k); });
 
     var saved = storeGet('settings');
     if (saved) Object.keys(settings).forEach(function (k) { if (k in saved) settings[k] = saved[k]; });
@@ -2654,7 +3280,8 @@
         el.jobList.value = '';
         if (v) openProject(v);
       });
-      window.addEventListener('pagehide', flushPending);
+      window.addEventListener('pagehide', function () { leaving = true; flushPending(); });
+      window.addEventListener('pageshow', function () { leaving = false; });
       listProjects();
       if (el.job.value) openProject(el.job.value); // carry on with the last project
       else setSync('No project open. Enter a project number to save your work to the portal.');
@@ -2663,11 +3290,26 @@
     el.colormap.value = settings.colormap; el.invert.checked = settings.invert;
     el.unit.value = settings.unit; el.pickMode.checked = settings.pickMode; el.snap.checked = settings.snap;
 
-    el.files.addEventListener('change', function () { addFiles(el.files.files); el.files.value = ''; });
+    el.files.addEventListener('change', function () {
+      var chosen = Array.prototype.slice.call(el.files.files); // a copy: clearing the input empties its list
+      el.files.value = '';
+      identify(chosen).then(addFiles);
+    });
+    var folderChoice = null; // a folder chosen while a project is still opening or closing
     el.folder.addEventListener('change', function () {
-      var files = Array.prototype.slice.call(el.folder.files); // a copy: clearing the input empties its list
+      var waiting = folderChoice !== null;
+      folderChoice = Array.prototype.slice.call(el.folder.files); // a copy: clearing the input empties its list
       el.folder.value = '';
-      openFolder(files);
+      if (waiting) return; // the newer choice takes the place of the one that was waiting
+      (function go() {
+        if (opening) { opening.then(go, go); return; } // decided on the settled project and scan list
+        var files = folderChoice;
+        identify(files).then(function () {
+          if (folderChoice !== files || opening) { go(); return; } // a newer choice, or a project began to open meanwhile
+          folderChoice = null;
+          openFolder(files);
+        });
+      })();
     });
     $('gprv-openFiles').addEventListener('click', function () { el.files.click(); });
     $('gprv-openFolder').addEventListener('click', function () { el.folder.click(); });
@@ -2676,7 +3318,7 @@
     document.addEventListener('dragover', function (e) { e.preventDefault(); });
     document.addEventListener('drop', function (e) {
       e.preventDefault();
-      if (e.dataTransfer && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+      if (e.dataTransfer && e.dataTransfer.files.length) identify(e.dataTransfer.files).then(addFiles);
     });
 
     var pending = false;

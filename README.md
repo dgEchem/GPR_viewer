@@ -22,13 +22,19 @@ Scans are read in the browser from the user's own disk. Scan files are never upl
 
 On the portal, work is kept in **projects**: picks, dielectric, scan positions and the display settings are saved to the database under a project number and opened again from there. On the plain page there are no projects and everything below is kept in the browser only.
 
+**How a scan is recognised.** Saved picks are matched to a file by its name, its size and a fingerprint of its contents (a hash of its first and last traces; the header is left out, so editing a header in other software does not break the match). Name and size alone are not enough: GSSI starts again at `File____001` in every project folder, and scans of the same length are the same size. The fingerprint is exact: it is taken from the recorded samples (the first traces, the last, and six places in between), so two stretches of wall that only look alike never match. Work saved before fingerprints were added (under name and size only) is not moved. The first file it is given to claims it: from then on the saved record carries that file's fingerprint at the end of its name (`File____001 |3aa8f0d8…`), so a different file of the same name and size cannot be taken for it. It is given to a file only when that file is the one open scan of that name and size; if two fit, it stays listed on its own and the page says so.
+
+**One open scan per name.** A name that turns up twice nearly always means a scan from another project or folder was opened by mistake. When a different scan is opened under a name already in the list (or a folder holds two), the page shows both radargrams side by side, with their folders, sizes, dates and picks, and asks which to keep. The other is only taken off the list: no file is touched and its picks stay saved. When several names are affected at once, one tick applies the same choice to all of them. A saved scan whose file is not open can still share a name with an open one; there is nothing to compare, so both stay listed and the page says so.
+
 **Open folder…** replaces the scan list instead of adding to it, so two jobs are never listed, or saved, together (`openFolder()` in the script):
 
 - With no project open, the folder's scans take the place of the list.
-- With a project open, its saved scans stay listed when the folder holds at least one of them (or the project has nothing saved yet). Scans left from an earlier folder with no picks or position are dropped.
-- With a project open and a folder that holds none of its saved scans, the folder is taken as another job: the project is closed first (its work is already saved) and the page asks for the new project number. To add those scans to the same project after all, open the project again; they stay in the list and join it.
+- With a project open, its saved scans stay listed when the folder holds at least one of them (or the project has nothing saved yet). Scans left from an earlier folder with no picks or position are dropped, and the scan that was showing is shown again.
+- With a project open and a folder that holds none of its saved scans, the folder is taken as another job and the page asks what to do. **OK** saves the open project in full, closes it only if every save reached the portal, and then opens the folder with no project, so nothing can be saved under the wrong number. If the portal cannot be reached, the project stays open and the folder is not opened. **Cancel** leaves everything as it is.
 
-**Open scans…** and dropping files add to the list.
+**Open scans…** and dropping files add to the list; that is the way to add scans from a second folder to the same project.
+
+When a project is opened while scans are already listed, picks made on them with no project open are carried into the project. If the project already has saved picks or a position for one of those scans, the page asks which to keep instead of replacing the saved ones.
 
 Without a project, picks and the per-scan dielectric are saved in the browser's `localStorage`, keyed by file name and file size. They survive a reload on the same browser and computer, but they do not follow the user to another device, and clearing site data removes them. The export buttons are the durable copy:
 
@@ -43,7 +49,9 @@ The **Analysis** checkbox shows a panel under the scan, lined up with it trace f
 - **Spectral centroid** – the centre frequency of the band's signal along the scan, in GHz. A drop means the high frequencies are being lost.
 - **Spectrum** (side panel) – the frequency content of the band at the cursor or at the selected pick, with its centroid, peak and bandwidth.
 
-"Average ±" sets how far along the scan each reading is averaged. The processing is the desktop app's (trace DC removal, running-median background removal, Hilbert envelope) and gives the same numbers. Scans over about 3 million samples are analysed on every second or third trace to keep the page responsive.
+"Average ±" sets how far along the scan each reading is averaged. The processing is the desktop app's (trace DC removal, running-median background removal, Hilbert envelope) and gives the same numbers. Scans over about 3 million samples are analysed on every second or third trace.
+
+The calculation runs in the background (the page starts its own script a second time as a worker), so choosing a scan shows its picture at once and the panel fills in a moment later; moving on to another scan drops the unfinished one. Where a background worker cannot be started, as when `index.html` is opened straight from disk, it runs on the page as before and long scans pause the page for a second or two.
 
 ## Map tab
 

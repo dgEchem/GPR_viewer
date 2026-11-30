@@ -178,7 +178,7 @@ function gpr_asset($file) {
                     <span id="gprv-v3Summary" class="gprv-hint"></span>
                 </div>
                 <div id="gprv-v3Wrap" class="gprv-wrap gprv-v3wrap"><canvas id="gprv-v3Canvas"></canvas></div>
-                <div class="gprv-foot"><span id="gprv-v3Readout"></span></div>
+                <div class="gprv-foot"><span id="gprv-v3Readout"></span><span id="gprv-v3Status" class="gprv-status" role="status"></span></div>
                 <p class="gprv-hint gprv-help">Each pick is a short bar at its cover depth, darker for deeper cover · drag to rotate · Shift+drag or right-drag to pan · wheel to zoom · click a pick to open it in its scan · click a scan line to make it the current scan · scan positions come from the Map tab</p>
             </section>
         </div>

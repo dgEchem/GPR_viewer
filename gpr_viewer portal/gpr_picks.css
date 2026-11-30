@@ -112,6 +112,27 @@
   .gprv-help { display: none; }
 }
 
+/* Choosing between two open scans of one name: both radargrams side by side. */
+.gprv-twin {
+  position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center;
+  padding: 16px; background: rgba(28, 37, 48, .55);
+}
+.gprv-twin-box {
+  width: min(1180px, 100%); max-height: 100%; overflow: auto; padding: 18px 20px;
+  background: var(--gprv-panel); color: var(--gprv-ink); border-radius: 8px; box-shadow: 0 12px 40px rgba(16, 32, 48, .35);
+}
+.gprv-twin-box h2 { font-size: 18px; margin: 0 0 6px; }
+.gprv-twin-box > p { margin: 0 0 14px; max-width: 78ch; }
+.gprv-twin-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.gprv-twin-side { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.gprv-twin-side h3 { font-size: 14px; margin: 0; overflow-wrap: anywhere; }
+.gprv-twin-side canvas { width: 100%; height: auto; border: 1px solid var(--gprv-line); border-radius: 5px; background: var(--gprv-bg); }
+.gprv-twin-side p { margin: 0; }
+.gprv-twin-picks { font-weight: 600; }
+.gprv .gprv-twin-side button { align-self: flex-start; margin-top: 4px; padding: 6px 16px; }
+.gprv-twin-all { display: block; margin-top: 14px; }
+@media (max-width: 760px) { .gprv-twin-pair { grid-template-columns: 1fr; } }
+
 /* Staff portal page shell (tools/gpr/gpr_viewer.php): header strip above the viewer. */
 .gprp-page { margin: 0; height: 100vh; display: flex; flex-direction: column; }
 .gprp-page .gprv { flex: 1 1 auto; height: auto; }
