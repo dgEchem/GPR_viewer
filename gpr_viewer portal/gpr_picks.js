@@ -3297,9 +3297,25 @@
     });
     var folderChoice = null; // a folder chosen while a project is still opening or closing
     el.folder.addEventListener('change', function () {
-      var waiting = folderChoice !== null;
-      folderChoice = Array.prototype.slice.call(el.folder.files); // a copy: clearing the input empties its list
+      var picked = Array.prototype.slice.call(el.folder.files); // a copy: clearing the input empties its list
       el.folder.value = '';
+      // Only the scans directly in the chosen folder are opened. Subfolders are ignored: they hold
+      // other things, such as RADAN's "Proc" folder of processed copies of the same scans.
+      function depth(f) { return String(f.webkitRelativePath || '').split('/').length; } // "Folder/file" is 2
+      function isScan(f) { return /\.dzt$/i.test(f.name); }
+      var direct = picked.filter(function (f) { return depth(f) <= 2; });
+      if (!direct.some(isScan)) {
+        var inside = {};
+        picked.forEach(function (f) { if (depth(f) > 2 && isScan(f)) inside[f.webkitRelativePath.split('/')[1]] = true; });
+        var subs = Object.keys(inside);
+        setStatus(subs.length
+          ? 'No .DZT files directly in that folder. Its subfolders are not opened: choose the folder that holds the scans (' +
+            subs.slice(0, 4).join(', ') + (subs.length > 4 ? ', …' : '') + ').'
+          : 'No .DZT files in that folder. The open scans were left as they are.');
+        return;
+      }
+      var waiting = folderChoice !== null;
+      folderChoice = direct;
       if (waiting) return; // the newer choice takes the place of the one that was waiting
       (function go() {
         if (opening) { opening.then(go, go); return; } // decided on the settled project and scan list
@@ -3313,6 +3329,7 @@
     });
     $('gprv-openFiles').addEventListener('click', function () { el.files.click(); });
     $('gprv-openFolder').addEventListener('click', function () { el.folder.click(); });
+    $('gprv-openFolder').title = 'Opens the scans directly in the folder you choose. Subfolders are ignored.';
 
     // on the whole page, so a file dropped on the portal header is not opened by the browser
     document.addEventListener('dragover', function (e) { e.preventDefault(); });

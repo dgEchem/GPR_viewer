@@ -26,7 +26,7 @@ On the portal, work is kept in **projects**: picks, dielectric, scan positions a
 
 **One open scan per name.** A name that turns up twice nearly always means a scan from another project or folder was opened by mistake. When a different scan is opened under a name already in the list (or a folder holds two), the page shows both radargrams side by side, with their folders, sizes, dates and picks, and asks which to keep. The other is only taken off the list: no file is touched and its picks stay saved. When several names are affected at once, one tick applies the same choice to all of them. A saved scan whose file is not open can still share a name with an open one; there is nothing to compare, so both stay listed and the page says so.
 
-**Open folder…** replaces the scan list instead of adding to it, so two jobs are never listed, or saved, together (`openFolder()` in the script):
+**Open folder…** opens the scans directly in the chosen folder and ignores its subfolders (RADAN's `Proc` folder of processed copies, for example), as the desktop app does. It replaces the scan list instead of adding to it, so two jobs are never listed, or saved, together (`openFolder()` in the script):
 
 - With no project open, the folder's scans take the place of the list.
 - With a project open, its saved scans stay listed when the folder holds at least one of them (or the project has nothing saved yet). Scans left from an earlier folder with no picks or position are dropped, and the scan that was showing is shown again.
