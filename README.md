@@ -53,6 +53,24 @@ The **Analysis** checkbox shows a panel under the scan, lined up with it trace f
 
 The calculation runs in the background (the page starts its own script a second time as a worker), so choosing a scan shows its picture at once and the panel fills in a moment later; moving on to another scan drops the unfinished one. Where a background worker cannot be started, as when `index.html` is opened straight from disk, it runs on the page as before and long scans pause the page for a second or two.
 
+## Auto-detect
+
+**Auto-detect** (on the scan toolbar, with the Analysis panel on) finds the bars in the orange depth band from the band-energy curve. A bar under the antenna shows on that curve as one smooth hump a few inches wide.
+
+Pressing it shows a preview and adds nothing: a hollow marker for each bar, on the scan and on the curve, and a count such as "33 found · 1 to check". The preview follows the band edges, "Average ±" and the gate as they are moved. **Add picks** adds them as ordinary picks, in one step that a single Undo takes back; **Cancel** leaves the scan as it was. Picks already on the scan are kept, and no bar is added on top of one.
+
+- **Found** – a smooth, single hump at or above the gate, about as wide as the others on the scan. Jagged or narrow peaks are left out.
+- **To check** – a weaker hump where the usual spacing between the found bars says a bar should be, or a curve still high at the very start or end of the scan (a bar cut off there). These are added in orange and marked in the list until they are clicked, which confirms them, or deleted.
+- **Gate** – the dashed line on the curve; drag it up or down. Humps below it are not "found".
+- **Mark depth at** – *Top edge of the reflection* (where black turns to white above the bright band; the default) or *Brightest white*. On the two scans this was measured on, the two differ by a steady 0.35 in, so use the one the dielectric was calibrated with.
+- **Gear** – the thresholds behind the rules above (how far a hump must stand out, how wide it must be, and so on), for trying the detector on other targets. **Reset to defaults** puts them and the gate back. The gear carries an orange dot while anything is off its default.
+
+Things to know:
+
+- It marks one bar per position: the strongest reflection in the band. Where cover changes a lot along a scan, make the band deep enough to hold every bar; a bar that runs out of the band is weak on the curve and gets marked at the wrong depth. The preview shows this as a marker that is off its bar. A second, deeper layer needs the band moved and a second run.
+- The "to check" mark is kept in the browser and written to the picks CSV (`to_check` column). The portal stores only where each pick is, so the mark is gone once picks are reloaded from a project.
+- The rules were set against hand picks on two scans (`webtest/detect.mjs`): every hand pick was found on both, with one extra on each.
+
 ## Map tab
 
 The **Map** tab puts every scan's picks on one plan view of the surface. Each scan needs a start position (X, Y) and a direction (+X, −X, +Y or −Y); a pick then sits at its distance along that line. Picks are drawn as short bars across the scan line, darker for deeper cover. Clicking a pick opens it in its scan.

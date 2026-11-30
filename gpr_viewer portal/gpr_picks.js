@@ -275,8 +275,8 @@
   }
 
   /** prepareAnalysis plus the frequency range of the spectrum plot (from the scan's own content). */
-  function analyseScan(data, nr, nt, dtNs) {
-    var A = prepareAnalysis(data, nr, nt);
+  function analyseScan(data, nr, nt, dtNs, maxCells) {
+    var A = prepareAnalysis(data, nr, nt, maxCells);
     var nyq = 0.5 / dtNs;
     var sp = bandSpectrum(A, A.nt2 >> 1, 0, nr - 1, 32, dtNs);
     var c = spectralMoments(sp.power, sp.dfGhz, 0, nyq).centroid;
@@ -380,6 +380,105 @@
       for (var i = 0; i < p.length; i++) sum[i] += p[i] / (b - a + 1);
     }
     return { power: sum, dfGhz: 1 / (nfft * dtNs) };
+  }
+
+  // -------------------------------------------------------------- auto-detect
+  // Finding bars on the band-energy curve. A bar under the antenna shows as one
+  // smooth hump in the energy of the band, a few inches wide. The rules below
+  // were measured against hand picks on two scans (see webtest/detect.mjs).
+
+  var AUTO_DEFAULTS = { gate: 3, standOut: 3, widthRatio: 0.6, maxPeaks: 1, weakStandOut: 2, lookWithin: 0.25 };
+
+  function medianOf(list) {
+    var sorted = list.slice().sort(function (a, b) { return a - b; });
+    return sorted.length ? sorted[sorted.length >> 1] : null;
+  }
+
+  /** The humps on a curve: peaks at or above `gate` that rise at least `standOut` above their
+   *  surroundings. For each: where (j), its height (db), its width at half that rise, and how
+   *  many peaks sit inside that width (1 for a smooth hump). */
+  function energyHumps(e, gate, standOut) {
+    var out = [], n = e.length, j, k;
+    for (j = 1; j < n - 1; j++) {
+      if (!(e[j] >= e[j - 1] && e[j] > e[j + 1]) || !(e[j] >= gate)) continue;
+      var left = e[j], right = e[j];
+      for (k = j - 1; k >= 0 && e[k] <= e[j]; k--) if (e[k] < left) left = e[k];
+      for (k = j + 1; k < n && e[k] <= e[j]; k++) if (e[k] < right) right = e[k];
+      var rise = e[j] - Math.max(left, right);
+      if (!(rise >= standOut)) continue;
+      var level = e[j] - rise / 2, a = j, b = j, peaks = 0;
+      while (a > 0 && e[a - 1] >= level) a--;
+      while (b < n - 1 && e[b + 1] >= level) b++;
+      for (k = a + 1; k < b; k++) if (e[k] > e[k - 1] && e[k] >= e[k + 1]) peaks++;
+      out.push({ j: j, db: e[j], width: b - a, peaks: peaks });
+    }
+    return out;
+  }
+
+  /** Bars on a band-energy curve (`energy`: dB relative to the scan median, one value per
+   *  analysed trace). Returns { bars: [{ j, db, kind }], spacing, width }: `kind` is 'found' for
+   *  a smooth, full-width hump above the gate, 'check' for a weaker hump where the spacing
+   *  between the found ones says a bar should be, or a curve still above the gate at an end of
+   *  the scan. `spacing` and `width` are in analysed traces (null when they cannot be told). */
+  function detectBars(energy, opts) {
+    var o = {};
+    Object.keys(AUTO_DEFAULTS).forEach(function (k) {
+      o[k] = opts && typeof opts[k] === 'number' && isFinite(opts[k]) ? opts[k] : AUTO_DEFAULTS[k];
+    });
+    var strong = energyHumps(energy, o.gate, o.standOut);
+    var width = medianOf(strong.map(function (h) { return h.width; }));
+    var bars = strong.filter(function (h) { return h.peaks <= o.maxPeaks && h.width >= o.widthRatio * width; })
+      .map(function (h) { return { j: h.j, db: h.db, kind: 'found' }; });
+    var at = bars.map(function (b) { return b.j; }), spacing = null, i, k;
+    if (at.length >= 4) spacing = medianOf(at.slice(1).map(function (j, n) { return j - at[n]; }));
+    function taken(j, reach) { return bars.some(function (b) { return Math.abs(b.j - j) < reach; }); }
+    if (spacing) {
+      var weak = energyHumps(energy, -Infinity, o.weakStandOut).filter(function (h) { return !taken(h.j, spacing / 2); });
+      var look = function (where) { // the best weaker hump near where a bar is expected
+        var best = null;
+        weak.forEach(function (h) { if (Math.abs(h.j - where) <= o.lookWithin * spacing && (!best || h.db > best.db)) best = h; });
+        if (!best || taken(best.j, spacing / 2)) return false;
+        bars.push({ j: best.j, db: best.db, kind: 'check' });
+        return true;
+      };
+      for (i = 0; i < at.length - 1; i++) {
+        var gap = at[i + 1] - at[i], n = Math.round(gap / spacing);
+        for (k = 1; k < n; k++) look(at[i] + k * gap / n);
+      }
+      for (k = at[0] - spacing; k > 0; k -= spacing) if (!look(k)) break;
+      for (k = at[at.length - 1] + spacing; k < energy.length; k += spacing) if (!look(k)) break;
+    }
+    // a bar cut off by the start or end of the scan has no peak: the curve is simply still high there
+    [0, energy.length - 1].forEach(function (end) {
+      if (energy[end] >= o.gate && !taken(end, spacing ? spacing / 2 : width || 1)) bars.push({ j: end, db: energy[end], kind: 'check' });
+    });
+    bars.sort(function (a, b) { return a.j - b.j; });
+    return { bars: bars, spacing: spacing, width: width };
+  }
+
+  /** The row to mark for a bar at analysed trace `j`, looking in rows r0..r1. The strongest
+   *  reflection there is found on the average of 7 traces; `rule` 'white' gives its brightest
+   *  white, 'edge' the row above it where black turns to white (the top edge of the reflection). */
+  function reflectionRow(A, j, r0, r1, rule) {
+    var nr = A.nr, nt = A.nt2, sig = new Float64Array(nr), env = new Float64Array(nr), r, k, n;
+    for (r = 0; r < nr; r++) {
+      var s = 0, e = 0;
+      for (k = -3, n = 0; k <= 3; k++) {
+        if (j + k < 0 || j + k >= nt) continue;
+        s += A.sig[r * nt + j + k]; e += Math.sqrt(A.envSq[r * nt + j + k]); n++;
+      }
+      sig[r] = s / n; env[r] = e / n;
+    }
+    r0 = Math.max(0, Math.min(r0, nr - 1)); r1 = Math.max(r0, Math.min(r1, nr - 1));
+    var strongest = r0, white;
+    for (r = r0; r <= r1; r++) if (env[r] > env[strongest]) strongest = r;
+    white = strongest;
+    for (r = Math.max(r0, strongest - 6); r <= Math.min(r1, strongest + 6); r++) if (sig[r] > sig[white]) white = r; // kept inside the band
+    if (rule !== 'edge') return white;
+    for (r = white; r > Math.max(0, white - 8); r--) { // the edge is under half a cycle above the white; it may be just above the band
+      if (sig[r - 1] <= 0) return Math.round(r - 1 + (0 - sig[r - 1]) / (sig[r] - sig[r - 1]));
+    }
+    return white; // no black above it within reach: the white itself
   }
 
   // ---------------------------------------------------------- scan positions
@@ -516,7 +615,8 @@
       readPositions: readPositions, matchPositions: matchPositions,
       parseDZT: parseDZT, metersPerTrace: metersPerTrace, prepareAnalysis: prepareAnalysis,
       bandEnergyDb: bandEnergyDb, centroidProfile: centroidProfile, bandSpectrum: bandSpectrum,
-      spectralMoments: spectralMoments, dztLayout: dztLayout, hashHex: hashHex, fft: fft, makeHilbert: makeHilbert, analyseScan: analyseScan,
+      spectralMoments: spectralMoments, dztLayout: dztLayout, hashHex: hashHex,
+      AUTO_DEFAULTS: AUTO_DEFAULTS, detectBars: detectBars, reflectionRow: reflectionRow, fft: fft, makeHilbert: makeHilbert, analyseScan: analyseScan,
       v3Basis: v3Basis, v3Proj: v3Proj, v3AutoZ: v3AutoZ, v3DepthBox: v3DepthBox
     };
   }
@@ -526,7 +626,7 @@
     if (typeof importScripts === 'function' && typeof self !== 'undefined') {
       self.onmessage = function (e) {
         var m = e.data, A;
-        try { A = analyseScan(m.data, m.nr, m.nt, m.dtNs); }
+        try { A = analyseScan(m.data, m.nr, m.nt, m.dtNs, m.maxCells); }
         catch (err) { self.postMessage({ id: m.id, error: String((err && err.message) || err) }); return; }
         self.postMessage({ id: m.id, A: A }, [A.sig.buffer, A.envSq.buffer]);
       };
@@ -540,7 +640,8 @@
     depthGain: 2.0, contrast: 2.0, colormap: 'gray', invert: false,
     unit: 'in', pickMode: true, snap: true, defaultEps: 7.0, job: '',
     analysis: true, profile: 'energy', smoothM: 0.0254, bandNs: null,
-    zScale: null, v3Drops: true, v3Grid: true, v3Radar: false // 3D tab; zScale null = automatic
+    zScale: null, v3Drops: true, v3Grid: true, v3Radar: false, // 3D tab; zScale null = automatic
+    autoGate: AUTO_DEFAULTS.gate, autoDepth: 'edge', autoOpts: null // auto-detect; autoOpts null = the default thresholds
   };
   var scans = [];      // {name, key, dzt, dzx, picks, eps, dxM, dtNs, nr, nt, data, undo}
   var current = null;
@@ -571,6 +672,7 @@
   var opening = null;     // an openProject() still waiting for the portal
   var openSeq = 0;        // only the answer to the latest openProject() is used
   var loadNote = '';      // a message to leave on the status line once the scan being read is shown
+  var auto = { on: false, bars: [], scale: null, gateY: 0 }; // the auto-detect preview: bars are { trace, row, kind, j }
   var wantedScan = null;  // the scan last asked for (it may still be loading); the arrow keys step from it
   var el = {};
 
@@ -597,11 +699,14 @@
     return name + mark;
   }
 
+  /** A pick as it is stored: where it is, and whether auto-detect left it "to check". */
+  function copyPick(p) { return p.check ? { trace: p.trace, row: p.row, check: true } : { trace: p.trace, row: p.row }; }
+
   function scanRecord(s) {
     return {
       name: recordName(s), eps: s.eps, dxM: s.dxM, dtNs: s.dtNs, nt: s.nt || null, place: s.place || null,
       updated: s.updated || 0,
-      picks: s.picks.map(function (p) { return { trace: p.trace, row: p.row }; })
+      picks: s.picks.map(copyPick)
     };
   }
 
@@ -751,7 +856,7 @@
   }
 
   function fillScan(s, rec) {
-    s.picks = (rec.picks || []).map(function (p) { return { trace: p.trace, row: p.row }; });
+    s.picks = (rec.picks || []).map(copyPick);
     if (rec.eps) s.eps = rec.eps;
     s.place = rec.place || null;
     if (!s.dxM) s.dxM = rec.dxM || null;
@@ -791,6 +896,7 @@
   function resetSession() {
     scans = []; current = null; selected = -1; tiles = []; prof = null; hover = null;
     lastTrace = null; pendingPick = null; specKey = ''; loadSeq++; wantedScan = null;
+    autoCancel();
     mapView.fit = true; mapHover = null; v3.fit = true;
     el.info.textContent = ''; el.readout.textContent = ''; el.eps.value = '';
     el.mapStatus.textContent = '';
@@ -1160,7 +1266,7 @@
       saved = saved || {};
       var fresh = {
         name: m[1], key: useKey, plain: plain, pin: pin, dzt: f, dzx: null,
-        picks: (saved.picks || []).map(function (p) { return { trace: p.trace, row: p.row }; }),
+        picks: (saved.picks || []).map(copyPick),
         eps: saved.eps || null, dxM: saved.dxM || null, dtNs: saved.dtNs || null,
         nt: saved.nt || null, place: saved.place || null, updated: saved.updated || 0,
         data: null, undo: [], onPortal: false, fresh: true
@@ -1502,6 +1608,7 @@
 
   function selectScan(s) {
     wantedScan = s;
+    autoCancel();
     if (!s.dzt) {
       setStatus(s.name + ' is saved in this project, but its file is not open here. Use "Open scans…" and choose ' + s.name + '.DZT to view it.');
       return;
@@ -1684,10 +1791,19 @@
       var x = tToX(p.trace + 0.5), y = rToY(p.row + 0.5);
       if (x < plot.x - 10 || x > plot.x + plot.w + 10) return;
       ctx.beginPath(); ctx.arc(x, y, i === selected ? 6 : 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = i === selected ? '#ffd23f' : '#19d3da';
+      ctx.fillStyle = i === selected ? '#ffd23f' : p.check ? '#ff9f1c' : '#19d3da';
       ctx.fill();
       ctx.lineWidth = 1.5; ctx.strokeStyle = '#102030'; ctx.stroke();
     });
+
+    // auto-detect preview: where picks would go
+    if (auto.on) {
+      auto.bars.forEach(function (bar) {
+        var bx = tToX(bar.trace + 0.5);
+        if (bx < plot.x - 10 || bx > plot.x + plot.w + 10) return;
+        autoMarker(ctx, bx, rToY(bar.row + 0.5), 6.5, bar.kind);
+      });
+    }
 
     // crosshair
     if (hover) {
@@ -1778,6 +1894,7 @@
   function scheduleAnalysis() {
     var s = current;
     if (!settings.analysis) { // switched off: drop a calculation that is still running
+      autoCancel();
       analysisJob++;
       if (analysisWorker && analysisBusy) { analysisWorker.terminate(); analysisWorker = null; analysisBusy = false; }
       clearAnalysisStatus();
@@ -1801,7 +1918,7 @@
       setTimeout(function () {
         if (!wanted()) return;
         var A;
-        try { A = analyseScan(s.data, s.nr, s.nt, s.dtNs); } catch (err) { failed(err.message); return; }
+        try { A = analyseScan(s.data, s.nr, s.nt, s.dtNs, MAX_ANALYSIS_CELLS); } catch (err) { failed(err.message); return; }
         finish(A);
       }, 20);
     }
@@ -1827,7 +1944,7 @@
       }
       analysisDone = function (A, why) { if (A) finish(A); else if (why) failed(why); else onPage(); };
       analysisBusy = true;
-      analysisWorker.postMessage({ id: job, data: s.data, nr: s.nr, nt: s.nt, dtNs: s.dtNs });
+      analysisWorker.postMessage({ id: job, data: s.data, nr: s.nr, nt: s.nt, dtNs: s.dtNs, maxCells: MAX_ANALYSIS_CELLS });
     } catch (err) {
       workerBroken = true; analysisWorker = null; analysisBusy = false;
       onPage();
@@ -1846,7 +1963,7 @@
   function updateProfile() {
     var s = current;
     updateBandText();
-    if (!s || !s.A || !settings.analysis) { draw(); return; }
+    if (!s || !s.A || !settings.analysis) { if (auto.on) autoRefresh(); draw(); return; }
     var b = bandRows(), half = smoothHalf(), v;
     if (settings.profile === 'centroid') {
       v = centroidProfile(s.A, b[0], b[1], half, s.dtNs);
@@ -1859,6 +1976,7 @@
       prof = { values: v, label: 'Band energy (dB relative to the scan median)', unit: 'dB', dec: 1, minSpan: 2 };
     }
     specKey = '';
+    if (auto.on) autoRefresh();
     draw();
   }
 
@@ -1924,15 +2042,33 @@
         var pj = Math.min(s.A.nt2 - 1, Math.round(p.trace / step));
         if (!isFinite(v[pj])) return;
         ctx.beginPath(); ctx.arc(tToX(p.trace + 0.5), yOf(v[pj]), i === selected ? 5 : 3.5, 0, Math.PI * 2);
-        ctx.fillStyle = i === selected ? '#ffd23f' : '#19d3da'; ctx.fill();
+        ctx.fillStyle = i === selected ? '#ffd23f' : p.check ? '#ff9f1c' : '#19d3da'; ctx.fill();
         ctx.lineWidth = 1; ctx.strokeStyle = '#102030'; ctx.stroke();
       });
+      auto.scale = { lo: lo, hi: hi, y: a.y, h: a.h };
+      if (auto.on && settings.profile === 'energy') {
+        // the gate, and a hollow marker on the curve for each bar that would be added
+        auto.gateY = Math.max(a.y + 2, Math.min(a.y + a.h - 2, yOf(settings.autoGate)));
+        ctx.setLineDash([6, 4]); ctx.strokeStyle = '#ff9f1c'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(plot.x, auto.gateY); ctx.lineTo(plot.x + plot.w, auto.gateY); ctx.stroke();
+        ctx.setLineDash([]);
+        var gateText = 'gate ' + settings.autoGate + ' dB (drag)', below = auto.gateY < a.y + 22;
+        var gw = ctx.measureText(gateText).width + 10, gx = plot.x + plot.w - 8 - gw, gy = below ? auto.gateY + 4 : auto.gateY - 19;
+        ctx.fillStyle = cssVar('--gprv-panel'); ctx.fillRect(gx, gy, gw, 15);
+        ctx.strokeStyle = '#ff9f1c'; ctx.lineWidth = 1; ctx.strokeRect(gx + 0.5, gy + 0.5, gw - 1, 14);
+        ctx.fillStyle = '#8a4b00'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        ctx.fillText(gateText, gx + 5, gy + 8);
+        auto.bars.forEach(function (bar) {
+          if (!isFinite(v[bar.j])) return;
+          autoMarker(ctx, tToX(bar.trace + 0.5), yOf(v[bar.j]), 5, bar.kind);
+        });
+      }
       if (hover) {
         ctx.strokeStyle = 'rgba(200,140,0,0.9)'; ctx.lineWidth = 1;
         ctx.beginPath(); ctx.moveTo(hover.x + 0.5, a.y); ctx.lineTo(hover.x + 0.5, a.y + a.h); ctx.stroke();
       }
       ctx.restore();
-    }
+    } else auto.scale = null;
     ctx.strokeStyle = muted; ctx.lineWidth = 1;
     ctx.strokeRect(plot.x + 0.5, a.y + 0.5, plot.w, a.h);
     ctx.fillStyle = muted; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
@@ -2068,6 +2204,14 @@
     setStatus('Picks cleared. Ctrl+Z brings them back.');
   }
 
+  /** Clicking a pick that auto-detect left "to check" confirms it. The mark is kept in this browser only. */
+  function confirmPick(i) {
+    var p = current && current.picks[i];
+    if (!p || !p.check) return;
+    delete p.check;
+    saveScan(current, false);
+  }
+
   function pickAt(x, y) {
     var best = -1, bd = 9 * 9;
     current.picks.forEach(function (p, i) {
@@ -2092,11 +2236,12 @@
       var dist = distOfTrace(s, p.trace), depth = depthOfRow(s, p.row);
       dists.push(dist); depths.push(depth);
       var tr = document.createElement('tr');
-      if (i === selected) tr.className = 'is-selected';
+      tr.className = (i === selected ? 'is-selected' : '') + (p.check ? ' is-check' : '');
+      if (p.check) tr.title = 'To check: found where the spacing says a bar should be. Click it to confirm, or delete it.';
       [String(i + 1), fmt(dist, du), fmt(depth, u), timeOfRow(s, p.row).toFixed(2)].forEach(function (text) {
         var td = document.createElement('td'); td.textContent = text; tr.appendChild(td);
       });
-      tr.addEventListener('click', function () { selected = i; centerOn(p); renderPicks(); });
+      tr.addEventListener('click', function () { selected = i; confirmPick(i); centerOn(p); renderPicks(); });
       el.pickBody.appendChild(tr);
     });
     if (!depths.length) {
@@ -2106,6 +2251,8 @@
     var mean = depths.reduce(function (a, b) { return a + b; }, 0) / depths.length;
     var text = depths.length + ' picks · cover ' + fmt(Math.min.apply(null, depths), u) + ' to ' +
       fmt(Math.max.apply(null, depths), u) + ', mean ' + fmt(mean, u) + ' ' + u;
+    var waiting = s.picks.filter(function (q) { return q.check; }).length;
+    if (waiting) text += ' · ' + waiting + ' to check';
     if (dists.length > 1) {
       text += ' · mean spacing ' + fmt((dists[dists.length - 1] - dists[0]) / (dists.length - 1), du) + ' ' + du;
     }
@@ -2119,6 +2266,212 @@
       clampView();
     }
     draw();
+  }
+
+  // ------------------------------------------------------ auto-detect preview
+  // Auto-detect shows where picks would go (hollow markers on the scan and on
+  // the band-energy curve) and adds nothing until "Add picks" is pressed. The
+  // preview follows the band edges, the gate line and "Average ±" as they move.
+
+  // The thresholds a user can change (behind the gear): key, slider id, label, lowest, highest, step.
+  var AUTO_SLIDERS = [
+    ['standOut', 'StandOut', 'Stands out by (dB)', 1, 12, 0.5],
+    ['widthRatio', 'Width', 'Width, share of typical', 0.2, 1, 0.05],
+    ['maxPeaks', 'Peaks', 'Peaks inside a hump, at most', 1, 4, 1],
+    ['weakStandOut', 'Weak', 'Weaker bar stands out by (dB)', 1, 8, 0.5],
+    ['lookWithin', 'Look', 'Look within (share of spacing)', 0.1, 0.5, 0.05]
+  ];
+
+  /** The thresholds in force: the stored ones where they are sensible numbers in range, else the defaults. */
+  function autoOptions() {
+    var o = { gate: settings.autoGate }, mine = settings.autoOpts || {};
+    AUTO_SLIDERS.forEach(function (row) {
+      var v = mine[row[0]];
+      o[row[0]] = typeof v === 'number' && v >= row[3] && v <= row[4] ? v : AUTO_DEFAULTS[row[0]];
+    });
+    return o;
+  }
+
+  /** Show the thresholds in the panel, and mark the gear when any is not at its default. */
+  function autoShowThresholds() {
+    var o = autoOptions(), changed = false;
+    AUTO_SLIDERS.forEach(function (row) {
+      var input = $('gprv-auto' + row[1]);
+      input.value = o[row[0]];
+      input.nextSibling.textContent = String(o[row[0]]);
+      if (o[row[0]] !== AUTO_DEFAULTS[row[0]]) changed = true;
+    });
+    el.autoGear.classList.toggle('is-changed', changed);
+    el.autoGear.title = changed ? 'Thresholds (changed from the defaults)' : 'Thresholds';
+  }
+
+  function autoMarker(ctx, x, y, radius, kind) {
+    ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.setLineDash([]); ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(16,32,48,0.65)'; ctx.stroke();
+    ctx.lineWidth = 2; ctx.strokeStyle = kind === 'check' ? '#ff9f1c' : '#19d3da';
+    if (kind === 'check') ctx.setLineDash([3, 3]);
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+
+  /** Work out the preview again from the curve as it is drawn now. */
+  function autoRefresh() {
+    var s = current;
+    auto.bars = [];
+    if (!auto.on) return;
+    if (!s || !s.A || !prof || settings.profile !== 'energy' || !settings.analysis) {
+      el.autoCount.textContent = 'Working out the band energy…';
+      el.autoAdd.disabled = true;
+      return;
+    }
+    var band = bandRows(), res = detectBars(prof.values, autoOptions()), step = s.A.step;
+    // a bar that lands on a pick already made is left out: hand picks are never doubled or moved
+    var reach = Math.max(res.spacing ? res.spacing / 3 : 0, res.width ? res.width / 2 : 0, 1);
+    var have = s.picks.map(function (q) { return q.trace / step; });
+    res.bars.forEach(function (bar) {
+      if (have.some(function (j) { return Math.abs(j - bar.j) < reach; })) return;
+      auto.bars.push({
+        j: bar.j, kind: bar.kind, trace: Math.min(s.nt - 1, bar.j * step),
+        row: reflectionRow(s.A, bar.j, band[0], band[1], settings.autoDepth)
+      });
+    });
+    var toCheck = auto.bars.filter(function (bar) { return bar.kind === 'check'; }).length;
+    el.autoCount.textContent = (auto.bars.length - toCheck) + ' found · ' + toCheck + ' to check';
+    el.autoAdd.disabled = !auto.bars.length;
+  }
+
+  function autoStart() {
+    if (auto.on || !current || !current.data || tab !== 'scan') return;
+    if (!settings.analysis) el.analysis.click(); // the preview is read off the band-energy curve
+    if (settings.profile !== 'energy') { settings.profile = 'energy'; el.profile.value = 'energy'; saveSettings(); }
+    auto.on = true;
+    el.autoBar.hidden = false;
+    el.auto.disabled = true;
+    updateProfile();
+  }
+
+  function autoCancel() {
+    if (!auto.on) return;
+    auto.on = false; auto.bars = [];
+    if (el.autoBar) { el.autoBar.hidden = true; el.auto.disabled = false; }
+    draw();
+  }
+
+  /** Add every bar of the preview as a pick, as one step that a single Undo takes back. */
+  function autoAdd() {
+    var s = current;
+    if (!auto.on || !s || !auto.bars.length) return;
+    var n = auto.bars.length;
+    pushUndo();
+    auto.bars.forEach(function (bar) {
+      s.picks.push(bar.kind === 'check' ? { trace: bar.trace, row: bar.row, check: true } : { trace: bar.trace, row: bar.row });
+    });
+    autoCancel();
+    selected = -1;
+    commitPicks();
+    setStatus(plural(n, 'pick') + ' added. Undo takes them all off again.');
+  }
+
+  /** The button and the preview bar are made here, so the page itself needs no change for this feature. */
+  function buildAuto() {
+    function make(tag, id, text) {
+      var e = document.createElement(tag);
+      if (id) e.id = 'gprv-' + id;
+      if (text) e.textContent = text;
+      return e;
+    }
+    var tools = el.analysis.parentNode.parentNode; // the toolbar row that holds the Analysis tick box
+    el.auto = make('button', 'auto', 'Auto-detect');
+    el.auto.type = 'button';
+    el.auto.title = 'Find the bars in the orange band from the band-energy curve. Nothing is added until you press "Add picks".';
+    tools.insertBefore(el.auto, el.analysis.parentNode.nextSibling);
+
+    el.autoBar = make('div', 'autoBar');
+    el.autoBar.className = 'gprv-autobar';
+    el.autoBar.hidden = true;
+    el.autoBar.appendChild(make('strong', '', 'Auto-detect'));
+    el.autoCount = make('span', 'autoCount');
+    el.autoCount.setAttribute('role', 'status');
+    el.autoBar.appendChild(el.autoCount);
+    var label = make('label', '', 'Mark depth at ');
+    el.autoDepth = make('select', 'autoDepth');
+    [['edge', 'Top edge of the reflection'], ['white', 'Brightest white']].forEach(function (o) {
+      var opt = make('option', '', o[1]);
+      opt.value = o[0];
+      el.autoDepth.appendChild(opt);
+    });
+    label.appendChild(el.autoDepth);
+    el.autoBar.appendChild(label);
+    el.autoAdd = make('button', 'autoAdd', 'Add picks');
+    el.autoAdd.type = 'button'; el.autoAdd.className = 'gprv-primary';
+    el.autoBar.appendChild(el.autoAdd);
+    var cancel = make('button', 'autoCancel', 'Cancel');
+    cancel.type = 'button';
+    el.autoBar.appendChild(cancel);
+    el.autoGear = make('button', 'autoGear', '⚙');
+    el.autoGear.type = 'button';
+    el.autoGear.className = 'gprv-gear';
+    el.autoGear.setAttribute('aria-label', 'Thresholds');
+    el.autoGear.setAttribute('aria-expanded', 'false');
+    el.autoGear.setAttribute('aria-controls', 'gprv-autoPanel');
+    el.autoBar.appendChild(el.autoGear);
+    var hint = make('span', '', 'Hollow markers show where picks would go. Drag the gate line on the energy curve, or the band edges on the scan.');
+    hint.className = 'gprv-hint';
+    el.autoBar.appendChild(hint);
+    // the thresholds: closed unless the gear is pressed, for trying the detector on other targets
+    var panel = make('div', 'autoPanel');
+    panel.className = 'gprv-autopanel';
+    panel.hidden = true;
+    AUTO_SLIDERS.forEach(function (row) {
+      var line = make('label', '', row[2] + ' '), input = make('input', 'auto' + row[1]);
+      input.type = 'range'; input.min = row[3]; input.max = row[4]; input.step = row[5];
+      line.appendChild(input);
+      line.appendChild(make('output'));
+      panel.appendChild(line);
+      input.addEventListener('input', function () {
+        var v = Number(input.value);
+        if (!(v >= row[3] && v <= row[4])) return;
+        var o = autoOptions();
+        o[row[0]] = v;
+        delete o.gate;
+        settings.autoOpts = o;
+        storeSet('settings', settings);
+        autoShowThresholds();
+        autoRefresh();
+        draw();
+      });
+    });
+    var reset = make('button', 'autoReset', 'Reset to defaults');
+    reset.type = 'button';
+    reset.className = 'gprv-reset';
+    panel.appendChild(reset);
+    reset.addEventListener('click', function () {
+      settings.autoOpts = null;
+      settings.autoGate = AUTO_DEFAULTS.gate;
+      storeSet('settings', settings);
+      autoShowThresholds();
+      autoRefresh();
+      draw();
+    });
+    el.autoBar.appendChild(panel);
+    el.autoGear.addEventListener('click', function () {
+      panel.hidden = !panel.hidden;
+      el.autoGear.setAttribute('aria-expanded', String(!panel.hidden));
+    });
+    tools.parentNode.insertBefore(el.autoBar, tools.nextSibling);
+
+    if (typeof settings.autoGate !== 'number' || !isFinite(settings.autoGate)) settings.autoGate = AUTO_DEFAULTS.gate;
+    if (settings.autoDepth !== 'white') settings.autoDepth = 'edge';
+    el.autoDepth.value = settings.autoDepth;
+    autoShowThresholds();
+    el.auto.addEventListener('click', autoStart);
+    el.autoAdd.addEventListener('click', autoAdd);
+    cancel.addEventListener('click', autoCancel);
+    el.autoDepth.addEventListener('change', function () {
+      settings.autoDepth = el.autoDepth.value === 'white' ? 'white' : 'edge';
+      storeSet('settings', settings);
+      autoRefresh();
+      draw();
+    });
   }
 
   // -------------------------------------------------------------- interaction
@@ -2205,8 +2558,9 @@
         if (hit >= 0) { selected = hit; deleteSelected(); }
         return;
       }
-      if (hit >= 0) { selected = hit; renderPicks(); draw(); return; }
+      if (hit >= 0) { selected = hit; confirmPick(hit); renderPicks(); draw(); return; }
       if (!settings.pickMode) { selected = -1; renderPicks(); draw(); return; }
+      if (auto.on) return; // previewing auto-detect: no hand picks until it is added or cancelled
       addPick(Math.min(current.nt - 1, Math.max(0, Math.floor(xToT(d.x)))),
         Math.min(current.nr - 1, Math.max(0, Math.floor(yToR(d.y)))));
     });
@@ -2229,10 +2583,29 @@
       var rect = el.acanvas.getBoundingClientRect();
       return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     }
+    var gateDrag = false;
+    function overGate(p) { return auto.on && auto.scale && settings.profile === 'energy' && Math.abs(p.y - auto.gateY) < 7; }
+    el.acanvas.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0 || !overGate(pos(e))) return;
+      gateDrag = true;
+      el.acanvas.setPointerCapture(e.pointerId);
+    });
+    function endGate() { if (gateDrag) { gateDrag = false; storeSet('settings', settings); } }
+    el.acanvas.addEventListener('pointerup', endGate);
+    el.acanvas.addEventListener('pointercancel', endGate);
     el.acanvas.addEventListener('pointermove', function (e) {
       var s = current;
       if (!s || !s.data) return;
       var p = pos(e);
+      if (gateDrag && auto.scale) {
+        var g = auto.scale.hi - (p.y - auto.scale.y) / auto.scale.h * (auto.scale.hi - auto.scale.lo);
+        settings.autoGate = Math.max(-40, Math.min(60, Math.round(g * 2) / 2)); // half-dB steps
+        hover = null;
+        autoRefresh();
+        draw();
+        return;
+      }
+      el.acanvas.style.cursor = overGate(p) ? 'ns-resize' : '';
       if (p.x < plot.x || p.x > plot.x + plot.w) { hover = null; el.readout.textContent = ''; draw(); return; }
       hover = { x: p.x, y: null };
       var t = Math.min(s.nt - 1, Math.max(0, Math.floor(xToT(p.x))));
@@ -2290,7 +2663,7 @@
   function exportCSV() {
     var u = settings.unit;
     var rows = [['scan', 'pick', 'distance_' + u, 'depth_' + u, 't0_ns', 'dielectric', 'trace', 'row',
-      'map_x_' + u, 'map_y_' + u]];
+      'map_x_' + u, 'map_y_' + u, 'to_check']];
     scans.forEach(function (s) {
       if (!s.picks.length || !s.dtNs) return;
       s.picks.forEach(function (p, i) {
@@ -2298,7 +2671,8 @@
           s.dxM ? (p.trace * s.dxM / UNIT_M[u]).toFixed(4) : '',
           depthOfRow(s, p.row).toFixed(4), timeOfRow(s, p.row).toFixed(4), s.eps, p.trace, p.row,
           s.place && s.dxM ? ((s.place.xM + p.trace * s.dxM * DIR_UNIT[s.place.dir][0]) / UNIT_M[u]).toFixed(4) : '',
-          s.place && s.dxM ? ((s.place.yM + p.trace * s.dxM * DIR_UNIT[s.place.dir][1]) / UNIT_M[u]).toFixed(4) : '']);
+          s.place && s.dxM ? ((s.place.yM + p.trace * s.dxM * DIR_UNIT[s.place.dir][1]) / UNIT_M[u]).toFixed(4) : '',
+          p.check ? 'yes' : '']);
       });
     });
     if (rows.length === 1) { setStatus('There are no picks to export yet.'); return; }
@@ -2338,6 +2712,7 @@
 
   function setTab(t) {
     tab = t;
+    if (t !== 'scan') autoCancel();
     el.scanView.hidden = t !== 'scan';
     el.mapView.hidden = t !== 'map';
     if (el.view3d) el.view3d.hidden = t !== '3d';
@@ -3220,15 +3595,14 @@
 
     // for the automated tests only: add ?gprvtest to the address
     if (/[?&]gprvtest\b/.test(window.location.search)) {
-      window.gprvTest = {
-        v3: function () {
+      window.gprvTest = window.gprvTest || {};
+      window.gprvTest.v3 = function () {
           return {
             az: v3.az, el: v3.el, scale: v3.scale, fit: v3.fit, zs: v3Zs(), lastMs: v3.lastMs,
             box: v3.geo ? { x0: v3.geo.x0, x1: v3.geo.x1, y0: v3.geo.y0, y1: v3.geo.y1, D: v3.geo.D, depthU: v3.geo.depthU } : null,
             hits: v3.hits.map(function (h) { return { scan: h.p.s.name, pick: h.p.i, x: h.x, y: h.y, cover: h.p.cover }; }),
             lines: v3.segs.map(function (s) { return { scan: s.l.s.name, ax: s.ax, ay: s.ay, bx: s.bx, by: s.by }; })
           };
-        }
       };
     }
   }
@@ -3407,6 +3781,26 @@
     $('gprv-csv').addEventListener('click', exportCSV);
     $('gprv-json').addEventListener('click', exportJSON);
 
+    buildAuto();
+    // for the automated tests only: add ?gprvtest to the address
+    if (/[?&]gprvtest\b/.test(window.location.search)) {
+      var hook = window.gprvTest = window.gprvTest || {};
+      hook.setBand = function (topIn, bottomIn) { // the analysis band, by depth in inches
+        var perRow = depthMOfRow(current, 1) / 0.0254;
+        settings.bandNs = [Math.round(topIn / perRow) * current.dtNs, Math.round(bottomIn / perRow) * current.dtNs];
+        updateProfile();
+      };
+      hook.setMaxCells = function (n) { MAX_ANALYSIS_CELLS = n; };
+      hook.picks = function () {
+        return current ? current.picks.map(function (q) { return { trace: q.trace, row: q.row, check: !!q.check }; }) : [];
+      };
+      hook.auto = function () {
+        return {
+          on: auto.on, gate: settings.autoGate, gateY: auto.gateY, step: current && current.A ? current.A.step : null,
+          bars: auto.bars.map(function (bar) { return { trace: bar.trace, row: bar.row, kind: bar.kind, j: bar.j }; })
+        };
+      };
+    }
     bindCanvas();
     bindProfile();
     bindKeys();

@@ -100,6 +100,8 @@
 .gprv-table tbody tr { cursor: pointer; }
 .gprv-table tbody tr:hover { background: var(--gprv-bg); }
 .gprv-table tr.is-selected { background: #ffe9a3; }
+.gprv-table tr.is-check td { color: #8a4b00; font-weight: 600; }
+.gprv-table tr.is-check td:first-child::before { content: '? '; }
 
 @media (max-width: 900px) {
   .gprv { height: auto; }
@@ -111,6 +113,29 @@
   .gprv-tablewrap { max-height: 260px; }
   .gprv-help { display: none; }
 }
+
+/* Auto-detect: the bar shown while a preview is up. */
+.gprv-autobar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 10px;
+  background: #fff6e5; border: 1px solid #f0c98a; border-radius: 5px;
+}
+.gprv-autobar #gprv-autoCount { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 11em; }
+.gprv-autobar .gprv-hint { flex: 1 1 280px; }
+.gprv .gprv-autobar select { padding: 4px 6px; }
+.gprv button:disabled { opacity: .5; cursor: default; }
+.gprv .gprv-gear { padding: 2px 8px; font-size: 16px; line-height: 1.2; position: relative; }
+.gprv .gprv-gear.is-changed { border-color: #c47a00; }
+.gprv .gprv-gear.is-changed::after {
+  content: ''; position: absolute; top: -4px; right: -4px; width: 9px; height: 9px;
+  border-radius: 50%; background: #ff9f1c; border: 1px solid #8a4b00;
+}
+.gprv-autopanel {
+  flex: 1 1 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 6px 18px;
+  align-items: center; padding-top: 8px; border-top: 1px solid #f0c98a;
+}
+.gprv-autopanel label { display: grid; grid-template-columns: 1fr 130px 2.6em; align-items: center; gap: 8px; }
+.gprv-autopanel output { font-variant-numeric: tabular-nums; text-align: right; }
+.gprv .gprv-reset { justify-self: start; padding: 7px 18px; font-weight: 600; background: #1c2530; border-color: #1c2530; color: #fff; }
 
 /* Choosing between two open scans of one name: both radargrams side by side. */
 .gprv-twin {
