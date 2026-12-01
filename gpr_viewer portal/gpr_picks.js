@@ -475,6 +475,7 @@
     white = strongest;
     for (r = Math.max(r0, strongest - 6); r <= Math.min(r1, strongest + 6); r++) if (sig[r] > sig[white]) white = r; // kept inside the band
     if (rule !== 'edge') return white;
+    if (!(sig[white] > 0)) return white; // nothing white in reach (the band misses the reflection): no edge to find
     for (r = white; r > Math.max(0, white - 8); r--) { // the edge is under half a cycle above the white; it may be just above the band
       if (sig[r - 1] <= 0) return Math.round(r - 1 + (0 - sig[r - 1]) / (sig[r] - sig[r - 1]));
     }
@@ -672,7 +673,10 @@
   var opening = null;     // an openProject() still waiting for the portal
   var openSeq = 0;        // only the answer to the latest openProject() is used
   var loadNote = '';      // a message to leave on the status line once the scan being read is shown
-  var auto = { on: false, bars: [], scale: null, gateY: 0 }; // the auto-detect preview: bars are { trace, row, kind, j }
+  // The auto-detect preview. bars are { trace, row, kind, j, ok }: kind 'found' or 'check' (flagged), ok = will be
+  // added. approved and removed hold the positions (analysed traces) of flagged bars the user approved and of
+  // markers they right-clicked to leave out; reach is how near a bar must be to one of those to count as it.
+  var auto = { on: false, bars: [], scale: null, gateY: 0, approved: [], removed: [], reach: 10 };
   var wantedScan = null;  // the scan last asked for (it may still be loading); the arrow keys step from it
   var el = {};
 
@@ -699,8 +703,8 @@
     return name + mark;
   }
 
-  /** A pick as it is stored: where it is, and whether auto-detect left it "to check". */
-  function copyPick(p) { return p.check ? { trace: p.trace, row: p.row, check: true } : { trace: p.trace, row: p.row }; }
+  /** A pick as it is stored: where it is. */
+  function copyPick(p) { return { trace: p.trace, row: p.row }; }
 
   function scanRecord(s) {
     return {
@@ -874,6 +878,7 @@
     if (s === current) {
       selected = -1;
       el.eps.value = s.eps;
+      if (auto.on) autoRefresh();
       renderPicks(); updateBandText(); draw();
     }
   }
@@ -932,6 +937,7 @@
         var keep = from === '' || from === next;
         job = next; settings.job = next; el.job.value = next; storeSet('settings', settings);
         if (!keep) resetSession();
+        else autoCancel(); // a project is opening on the scans already listed: their picks may change
 
         var remote = j.scans || {}, seen = {}, carried = 0, clash = [], claimed = [], apart = [];
         function worked(r) { return !!r && ((r.picks || []).length > 0 || !!r.place); }
@@ -1631,6 +1637,7 @@
       if (!s.eps) s.eps = s.fileEps || settings.defaultEps;
       var misfit = s.picks.filter(function (p) { return p.trace >= s.nt || p.row >= s.nr; }).length;
 
+      autoCancel(); // a preview started while this scan was still being read belongs to the scan before
       current = s; selected = -1; hover = null; prof = null; lastTrace = null; s.A = null;
       el.eps.value = s.eps;
       buildImage();
@@ -1791,7 +1798,7 @@
       var x = tToX(p.trace + 0.5), y = rToY(p.row + 0.5);
       if (x < plot.x - 10 || x > plot.x + plot.w + 10) return;
       ctx.beginPath(); ctx.arc(x, y, i === selected ? 6 : 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = i === selected ? '#ffd23f' : p.check ? '#ff9f1c' : '#19d3da';
+      ctx.fillStyle = i === selected ? '#ffd23f' : '#19d3da';
       ctx.fill();
       ctx.lineWidth = 1.5; ctx.strokeStyle = '#102030'; ctx.stroke();
     });
@@ -1801,7 +1808,7 @@
       auto.bars.forEach(function (bar) {
         var bx = tToX(bar.trace + 0.5);
         if (bx < plot.x - 10 || bx > plot.x + plot.w + 10) return;
-        autoMarker(ctx, bx, rToY(bar.row + 0.5), 6.5, bar.kind);
+        autoMarker(ctx, bx, rToY(bar.row + 0.5), 6.5, bar.kind, bar.ok);
       });
     }
 
@@ -1912,6 +1919,7 @@
       updateProfile();
     }
     function failed(why) {
+      if (wanted()) autoCancel();
       if (wanted()) setStatus('The analysis of ' + s.name + ' could not be worked out (' + why + '). The scan itself is not affected.');
     }
     function onPage() {
@@ -2042,7 +2050,7 @@
         var pj = Math.min(s.A.nt2 - 1, Math.round(p.trace / step));
         if (!isFinite(v[pj])) return;
         ctx.beginPath(); ctx.arc(tToX(p.trace + 0.5), yOf(v[pj]), i === selected ? 5 : 3.5, 0, Math.PI * 2);
-        ctx.fillStyle = i === selected ? '#ffd23f' : p.check ? '#ff9f1c' : '#19d3da'; ctx.fill();
+        ctx.fillStyle = i === selected ? '#ffd23f' : '#19d3da'; ctx.fill();
         ctx.lineWidth = 1; ctx.strokeStyle = '#102030'; ctx.stroke();
       });
       auto.scale = { lo: lo, hi: hi, y: a.y, h: a.h };
@@ -2059,8 +2067,8 @@
         ctx.fillStyle = '#8a4b00'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
         ctx.fillText(gateText, gx + 5, gy + 8);
         auto.bars.forEach(function (bar) {
-          if (!isFinite(v[bar.j])) return;
-          autoMarker(ctx, tToX(bar.trace + 0.5), yOf(v[bar.j]), 5, bar.kind);
+          bar.cy = isFinite(v[bar.j]) ? yOf(v[bar.j]) : null; // where its marker is on the curve, for clicks
+          if (bar.cy !== null) autoMarker(ctx, tToX(bar.trace + 0.5), bar.cy, 5, bar.kind, bar.ok);
         });
       }
       if (hover) {
@@ -2152,6 +2160,7 @@
     saveScan(s);
     renderPicks();
     renderScanList();
+    if (auto.on) autoRefresh(); // picks changed under a preview (an undo, a delete): it must not offer bars that now have one
     draw();
   }
 
@@ -2204,14 +2213,6 @@
     setStatus('Picks cleared. Ctrl+Z brings them back.');
   }
 
-  /** Clicking a pick that auto-detect left "to check" confirms it. The mark is kept in this browser only. */
-  function confirmPick(i) {
-    var p = current && current.picks[i];
-    if (!p || !p.check) return;
-    delete p.check;
-    saveScan(current, false);
-  }
-
   function pickAt(x, y) {
     var best = -1, bd = 9 * 9;
     current.picks.forEach(function (p, i) {
@@ -2236,12 +2237,11 @@
       var dist = distOfTrace(s, p.trace), depth = depthOfRow(s, p.row);
       dists.push(dist); depths.push(depth);
       var tr = document.createElement('tr');
-      tr.className = (i === selected ? 'is-selected' : '') + (p.check ? ' is-check' : '');
-      if (p.check) tr.title = 'To check: found where the spacing says a bar should be. Click it to confirm, or delete it.';
+      if (i === selected) tr.className = 'is-selected';
       [String(i + 1), fmt(dist, du), fmt(depth, u), timeOfRow(s, p.row).toFixed(2)].forEach(function (text) {
         var td = document.createElement('td'); td.textContent = text; tr.appendChild(td);
       });
-      tr.addEventListener('click', function () { selected = i; confirmPick(i); centerOn(p); renderPicks(); });
+      tr.addEventListener('click', function () { selected = i; centerOn(p); renderPicks(); });
       el.pickBody.appendChild(tr);
     });
     if (!depths.length) {
@@ -2251,8 +2251,6 @@
     var mean = depths.reduce(function (a, b) { return a + b; }, 0) / depths.length;
     var text = depths.length + ' picks · cover ' + fmt(Math.min.apply(null, depths), u) + ' to ' +
       fmt(Math.max.apply(null, depths), u) + ', mean ' + fmt(mean, u) + ' ' + u;
-    var waiting = s.picks.filter(function (q) { return q.check; }).length;
-    if (waiting) text += ' · ' + waiting + ' to check';
     if (dists.length > 1) {
       text += ' · mean spacing ' + fmt((dists[dists.length - 1] - dists[0]) / (dists.length - 1), du) + ' ' + du;
     }
@@ -2305,13 +2303,23 @@
     el.autoGear.title = changed ? 'Thresholds (changed from the defaults)' : 'Thresholds';
   }
 
-  function autoMarker(ctx, x, y, radius, kind) {
+  /** A hollow marker: teal for a found bar; orange for a flagged one, dashed until it is approved. */
+  function autoMarker(ctx, x, y, radius, kind, ok) {
     ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2);
     ctx.setLineDash([]); ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(16,32,48,0.65)'; ctx.stroke();
     ctx.lineWidth = 2; ctx.strokeStyle = kind === 'check' ? '#ff9f1c' : '#19d3da';
-    if (kind === 'check') ctx.setLineDash([3, 3]);
+    if (kind === 'check' && !ok) ctx.setLineDash([3, 3]);
     ctx.stroke(); ctx.setLineDash([]);
+    if (kind === 'check' && ok) { // approved: a filled centre
+      ctx.beginPath(); ctx.arc(x, y, radius * 0.45, 0, Math.PI * 2);
+      ctx.fillStyle = '#ff9f1c'; ctx.fill();
+    }
   }
+
+  /** Is this the reflection an approval or a right-click was made on? It has to be at the same place along the
+   *  scan and at about the same depth: with the band moved to another layer, the bars there are asked about afresh. */
+  function autoSame(mark, j, row) { return Math.abs(mark.j - j) <= auto.reach && Math.abs(mark.row - row) <= 8; }
+  function autoNear(list, j, row) { return list.some(function (mark) { return autoSame(mark, j, row); }); }
 
   /** Work out the preview again from the curve as it is drawn now. */
   function autoRefresh() {
@@ -2320,30 +2328,75 @@
     if (!auto.on) return;
     if (!s || !s.A || !prof || settings.profile !== 'energy' || !settings.analysis) {
       el.autoCount.textContent = 'Working out the band energy…';
-      el.autoAdd.disabled = true;
+      el.autoAdd.textContent = 'Add picks'; el.autoAdd.disabled = true;
+      el.autoAllLabel.style.visibility = 'hidden';
       return;
     }
     var band = bandRows(), res = detectBars(prof.values, autoOptions()), step = s.A.step;
-    // a bar that lands on a pick already made is left out: hand picks are never doubled or moved
+    // a bar that lands on a pick already made in this band is left out: hand picks are never doubled or moved
     var reach = Math.max(res.spacing ? res.spacing / 3 : 0, res.width ? res.width / 2 : 0, 1);
-    var have = s.picks.map(function (q) { return q.trace / step; });
+    var have = s.picks.filter(function (q) { return q.row >= band[0] - 8 && q.row <= band[1]; }) // picks in this band
+      .map(function (q) { return q.trace / step; });
+    auto.reach = Math.max(res.width ? res.width / 2 : 0, 10 / step);
     res.bars.forEach(function (bar) {
       if (have.some(function (j) { return Math.abs(j - bar.j) < reach; })) return;
+      var row = reflectionRow(s.A, bar.j, band[0], band[1], settings.autoDepth);
+      if (autoNear(auto.removed, bar.j, row)) return; // right-clicked: left out
       auto.bars.push({
-        j: bar.j, kind: bar.kind, trace: Math.min(s.nt - 1, bar.j * step),
-        row: reflectionRow(s.A, bar.j, band[0], band[1], settings.autoDepth)
+        j: bar.j, kind: bar.kind, trace: Math.min(s.nt - 1, bar.j * step), row: row,
+        ok: bar.kind === 'found' || autoNear(auto.approved, bar.j, row)
       });
     });
-    var toCheck = auto.bars.filter(function (bar) { return bar.kind === 'check'; }).length;
-    el.autoCount.textContent = (auto.bars.length - toCheck) + ' found · ' + toCheck + ' to check';
-    el.autoAdd.disabled = !auto.bars.length;
+    var flagged = auto.bars.filter(function (bar) { return bar.kind === 'check'; });
+    var approved = flagged.filter(function (bar) { return bar.ok; }).length, adding = auto.bars.filter(function (bar) { return bar.ok; }).length;
+    var text = (auto.bars.length - flagged.length) + ' found';
+    if (flagged.length) {
+      text += ' · ' + plural(flagged.length, 'flagged pick') + (approved === flagged.length ? ' approved' : '. Placement okay?');
+    }
+    el.autoCount.textContent = text;
+    el.autoAllLabel.style.visibility = flagged.length ? '' : 'hidden';
+    el.autoAll.checked = flagged.length > 0 && approved === flagged.length;
+    el.autoAdd.textContent = adding ? 'Add ' + plural(adding, 'pick') : 'Add picks';
+    el.autoAdd.disabled = !adding;
+  }
+
+  /** The preview marker under a point on the scan, if any. */
+  function autoBarAt(x, y) {
+    var best = null, bd = 11 * 11;
+    auto.bars.forEach(function (bar) {
+      var dx = tToX(bar.trace + 0.5) - x, dy = rToY(bar.row + 0.5) - y, d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = bar; }
+    });
+    return best;
+  }
+
+  /** The preview marker under a point on the energy curve, if any. */
+  function autoCurveBarAt(x, y) {
+    var best = null, bd = 9 * 9;
+    if (x < plot.x - 6 || x > plot.x + plot.w + 6) return null;
+    auto.bars.forEach(function (bar) {
+      if (typeof bar.cy !== 'number') return;
+      var dx = tToX(bar.trace + 0.5) - x, dy = bar.cy - y, d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = bar; }
+    });
+    return best;
+  }
+
+  /** A click on a preview marker: a flagged one is approved (or un-approved); a right-click leaves any marker out. */
+  function autoClick(bar, rightButton) {
+    if (rightButton) auto.removed.push({ j: bar.j, row: bar.row });
+    else if (bar.kind !== 'check') return;
+    else if (bar.ok) auto.approved = auto.approved.filter(function (mark) { return !autoSame(mark, bar.j, bar.row); });
+    else auto.approved.push({ j: bar.j, row: bar.row });
+    autoRefresh();
+    draw();
   }
 
   function autoStart() {
     if (auto.on || !current || !current.data || tab !== 'scan') return;
     if (!settings.analysis) el.analysis.click(); // the preview is read off the band-energy curve
     if (settings.profile !== 'energy') { settings.profile = 'energy'; el.profile.value = 'energy'; saveSettings(); }
-    auto.on = true;
+    auto.on = true; auto.approved = []; auto.removed = [];
     el.autoBar.hidden = false;
     el.auto.disabled = true;
     updateProfile();
@@ -2351,24 +2404,26 @@
 
   function autoCancel() {
     if (!auto.on) return;
-    auto.on = false; auto.bars = [];
+    auto.on = false; auto.bars = []; auto.approved = []; auto.removed = [];
     if (el.autoBar) { el.autoBar.hidden = true; el.auto.disabled = false; }
     draw();
   }
 
-  /** Add every bar of the preview as a pick, as one step that a single Undo takes back. */
+  /** Add the found bars and the approved flagged ones as ordinary picks, as one step that a single Undo
+   *  takes back. A flagged bar that was neither approved nor left out is not added. */
   function autoAdd() {
     var s = current;
-    if (!auto.on || !s || !auto.bars.length) return;
-    var n = auto.bars.length;
+    if (!auto.on || !s) return;
+    autoRefresh(); // against the scan and its picks as they are at this moment
+    var adding = auto.bars.filter(function (bar) { return bar.ok; }), left = auto.bars.length - adding.length;
+    if (!adding.length) { draw(); return; }
     pushUndo();
-    auto.bars.forEach(function (bar) {
-      s.picks.push(bar.kind === 'check' ? { trace: bar.trace, row: bar.row, check: true } : { trace: bar.trace, row: bar.row });
-    });
+    adding.forEach(function (bar) { s.picks.push({ trace: bar.trace, row: bar.row }); });
     autoCancel();
     selected = -1;
     commitPicks();
-    setStatus(plural(n, 'pick') + ' added. Undo takes them all off again.');
+    setStatus(plural(adding.length, 'pick') + ' added. Undo takes them all off again.' +
+      (left ? ' ' + plural(left, 'flagged pick') + ' not approved ' + (left === 1 ? 'was' : 'were') + ' left out.' : ''));
   }
 
   /** The button and the preview bar are made here, so the page itself needs no change for this feature. */
@@ -2388,10 +2443,27 @@
     el.autoBar = make('div', 'autoBar');
     el.autoBar.className = 'gprv-autobar';
     el.autoBar.hidden = true;
-    el.autoBar.appendChild(make('strong', '', 'Auto-detect'));
+    var top = make('div'), actions = make('div');
+    top.className = actions.className = 'gprv-autorow';
+    el.autoBar.appendChild(top); el.autoBar.appendChild(actions);
+    top.appendChild(make('strong', '', 'Auto-detect'));
     el.autoCount = make('span', 'autoCount');
     el.autoCount.setAttribute('role', 'status');
-    el.autoBar.appendChild(el.autoCount);
+    top.appendChild(el.autoCount);
+    el.autoAllLabel = make('label');
+    el.autoAll = make('input', 'autoAll');
+    el.autoAll.type = 'checkbox';
+    el.autoAllLabel.appendChild(el.autoAll);
+    el.autoAllLabel.appendChild(document.createTextNode(' Approve all'));
+    el.autoAllLabel.title = 'Approve every flagged (orange) pick. Or click them one at a time, on the scan or on the curve.';
+    el.autoAllLabel.style.visibility = 'hidden'; // hidden this way it keeps its place, so the row does not change size
+    top.appendChild(el.autoAllLabel);
+    el.autoAll.addEventListener('change', function () {
+      auto.approved = el.autoAll.checked
+        ? auto.bars.filter(function (bar) { return bar.kind === 'check'; }).map(function (bar) { return { j: bar.j, row: bar.row }; }) : [];
+      autoRefresh();
+      draw();
+    });
     var label = make('label', '', 'Mark depth at ');
     el.autoDepth = make('select', 'autoDepth');
     [['edge', 'Top edge of the reflection'], ['white', 'Brightest white']].forEach(function (o) {
@@ -2400,27 +2472,32 @@
       el.autoDepth.appendChild(opt);
     });
     label.appendChild(el.autoDepth);
-    el.autoBar.appendChild(label);
+    actions.appendChild(label);
     el.autoAdd = make('button', 'autoAdd', 'Add picks');
     el.autoAdd.type = 'button'; el.autoAdd.className = 'gprv-primary';
-    el.autoBar.appendChild(el.autoAdd);
+    actions.appendChild(el.autoAdd);
     var cancel = make('button', 'autoCancel', 'Cancel');
     cancel.type = 'button';
-    el.autoBar.appendChild(cancel);
+    actions.appendChild(cancel);
     el.autoGear = make('button', 'autoGear', '⚙');
     el.autoGear.type = 'button';
     el.autoGear.className = 'gprv-gear';
     el.autoGear.setAttribute('aria-label', 'Thresholds');
     el.autoGear.setAttribute('aria-expanded', 'false');
     el.autoGear.setAttribute('aria-controls', 'gprv-autoPanel');
-    el.autoBar.appendChild(el.autoGear);
-    var hint = make('span', '', 'Hollow markers show where picks would go. Drag the gate line on the energy curve, or the band edges on the scan.');
+    actions.appendChild(el.autoGear);
+    var hint = make('span', '', 'Hollow markers show where picks would go. Flagged ones (orange) were found by the spacing between bars: ' +
+      'click one to approve it. Right-click any marker to leave it out. Drag the gate line on the energy curve, or the band edges on the scan.');
     hint.className = 'gprv-hint';
     el.autoBar.appendChild(hint);
     // the thresholds: closed unless the gear is pressed, for trying the detector on other targets
     var panel = make('div', 'autoPanel');
     panel.className = 'gprv-autopanel';
     panel.hidden = true;
+    var warning = make('p', '', 'Do not change these unless auto-detect is not working for your dataset. ' +
+      'The settings are optimized for typical reinforcing bar in concrete.');
+    warning.className = 'gprv-autowarn';
+    panel.appendChild(warning);
     AUTO_SLIDERS.forEach(function (row) {
       var line = make('label', '', row[2] + ' '), input = make('input', 'auto' + row[1]);
       input.type = 'range'; input.min = row[3]; input.max = row[4]; input.step = row[5];
@@ -2518,6 +2595,8 @@
       if (!current || !current.data) return;
       var p = pointerPos(e);
       if (drag && drag.band) {
+        // a press that has not moved yet is not a drag: on a preview marker it is a click on that marker
+        if (!drag.moved && (p.x - drag.x) * (p.x - drag.x) + (p.y - drag.y) * (p.y - drag.y) < 16) return;
         var b = bandRows(), br = Math.round(yToR(p.y));
         if (drag.band === 'top') b[0] = Math.max(0, Math.min(br, b[1] - 3));
         else b[1] = Math.min(current.nr - 1, Math.max(br - 1, b[0] + 3));
@@ -2537,7 +2616,7 @@
         return;
       }
       if (!inPlot(p)) { hover = null; el.readout.textContent = ''; el.canvas.style.cursor = ''; draw(); return; }
-      el.canvas.style.cursor = settings.analysis && bandEdgeAt(p.y) ? 'ns-resize' : '';
+      el.canvas.style.cursor = settings.analysis && bandEdgeAt(p.y) ? 'ns-resize' : auto.on && autoBarAt(p.x, p.y) ? 'pointer' : '';
       hover = p;
       var s = current;
       var t = Math.min(s.nt - 1, Math.max(0, Math.floor(xToT(p.x))));
@@ -2551,14 +2630,19 @@
     el.canvas.addEventListener('pointerup', function (e) {
       if (!drag) return;
       var d = drag; drag = null;
-      if (d.band) { saveSettings(); return; }
+      if (d.band && d.moved) { saveSettings(); return; }
       if (d.moved || !current) return;
+      if (auto.on) { // a preview marker under the pointer takes the click, also where it sits on a band line
+        var bar = autoBarAt(d.x, d.y);
+        if (bar) { if (d.button !== 1) autoClick(bar, d.button === 2); return; }
+      }
+      if (d.band) return; // a press on a band line that did not move: nothing
       var hit = pickAt(d.x, d.y);
       if (d.button === 2) {
         if (hit >= 0) { selected = hit; deleteSelected(); }
         return;
       }
-      if (hit >= 0) { selected = hit; confirmPick(hit); renderPicks(); draw(); return; }
+      if (hit >= 0) { selected = hit; renderPicks(); draw(); return; }
       if (!settings.pickMode) { selected = -1; renderPicks(); draw(); return; }
       if (auto.on) return; // previewing auto-detect: no hand picks until it is added or cancelled
       addPick(Math.min(current.nt - 1, Math.max(0, Math.floor(xToT(d.x)))),
@@ -2583,21 +2667,36 @@
       var rect = el.acanvas.getBoundingClientRect();
       return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     }
-    var gateDrag = false;
+    // a press on the curve during a preview: moved, it drags the gate line; not moved, it is a click on a marker
+    var press = null;
     function overGate(p) { return auto.on && auto.scale && settings.profile === 'energy' && Math.abs(p.y - auto.gateY) < 7; }
+    function markerAt(p) { return auto.on && settings.profile === 'energy' ? autoCurveBarAt(p.x, p.y) : null; }
     el.acanvas.addEventListener('pointerdown', function (e) {
-      if (e.button !== 0 || !overGate(pos(e))) return;
-      gateDrag = true;
+      var p = pos(e), gate = e.button === 0 && overGate(p);
+      if (!gate && !markerAt(p)) return;
+      press = { x: p.x, y: p.y, button: e.button, gate: gate, moved: false };
       el.acanvas.setPointerCapture(e.pointerId);
     });
-    function endGate() { if (gateDrag) { gateDrag = false; storeSet('settings', settings); } }
-    el.acanvas.addEventListener('pointerup', endGate);
-    el.acanvas.addEventListener('pointercancel', endGate);
+    el.acanvas.addEventListener('pointerup', function () {
+      var d = press;
+      press = null;
+      if (!d) return;
+      if (d.moved) { if (d.gate) storeSet('settings', settings); return; }
+      var bar = markerAt(d);
+      if (bar && d.button !== 1) autoClick(bar, d.button === 2);
+    });
+    el.acanvas.addEventListener('pointercancel', function () {
+      if (press && press.gate && press.moved) storeSet('settings', settings);
+      press = null;
+    });
+    el.acanvas.addEventListener('contextmenu', function (e) { if (auto.on) e.preventDefault(); }); // right-click leaves a marker out
     el.acanvas.addEventListener('pointermove', function (e) {
       var s = current;
       if (!s || !s.data) return;
       var p = pos(e);
-      if (gateDrag && auto.scale) {
+      if (press && !press.moved && (p.x - press.x) * (p.x - press.x) + (p.y - press.y) * (p.y - press.y) < 16) return;
+      if (press) press.moved = true;
+      if (press && press.gate && auto.scale) {
         var g = auto.scale.hi - (p.y - auto.scale.y) / auto.scale.h * (auto.scale.hi - auto.scale.lo);
         settings.autoGate = Math.max(-40, Math.min(60, Math.round(g * 2) / 2)); // half-dB steps
         hover = null;
@@ -2605,7 +2704,7 @@
         draw();
         return;
       }
-      el.acanvas.style.cursor = overGate(p) ? 'ns-resize' : '';
+      el.acanvas.style.cursor = overGate(p) ? 'ns-resize' : markerAt(p) ? 'pointer' : '';
       if (p.x < plot.x || p.x > plot.x + plot.w) { hover = null; el.readout.textContent = ''; draw(); return; }
       hover = { x: p.x, y: null };
       var t = Math.min(s.nt - 1, Math.max(0, Math.floor(xToT(p.x))));
@@ -2663,7 +2762,7 @@
   function exportCSV() {
     var u = settings.unit;
     var rows = [['scan', 'pick', 'distance_' + u, 'depth_' + u, 't0_ns', 'dielectric', 'trace', 'row',
-      'map_x_' + u, 'map_y_' + u, 'to_check']];
+      'map_x_' + u, 'map_y_' + u]];
     scans.forEach(function (s) {
       if (!s.picks.length || !s.dtNs) return;
       s.picks.forEach(function (p, i) {
@@ -2671,8 +2770,7 @@
           s.dxM ? (p.trace * s.dxM / UNIT_M[u]).toFixed(4) : '',
           depthOfRow(s, p.row).toFixed(4), timeOfRow(s, p.row).toFixed(4), s.eps, p.trace, p.row,
           s.place && s.dxM ? ((s.place.xM + p.trace * s.dxM * DIR_UNIT[s.place.dir][0]) / UNIT_M[u]).toFixed(4) : '',
-          s.place && s.dxM ? ((s.place.yM + p.trace * s.dxM * DIR_UNIT[s.place.dir][1]) / UNIT_M[u]).toFixed(4) : '',
-          p.check ? 'yes' : '']);
+          s.place && s.dxM ? ((s.place.yM + p.trace * s.dxM * DIR_UNIT[s.place.dir][1]) / UNIT_M[u]).toFixed(4) : '']);
       });
     });
     if (rows.length === 1) { setStatus('There are no picks to export yet.'); return; }
@@ -3753,7 +3851,11 @@
     el.analysis.checked = settings.analysis; el.profile.value = settings.profile;
     showSmooth();
     el.analysis.addEventListener('change', function () { settings.analysis = el.analysis.checked; saveSettings(); showAnalysis(); });
-    el.profile.addEventListener('change', function () { settings.profile = el.profile.value; saveSettings(); updateProfile(); });
+    el.profile.addEventListener('change', function () {
+      settings.profile = el.profile.value;
+      if (settings.profile !== 'energy') autoCancel(); // auto-detect reads the band-energy curve
+      saveSettings(); updateProfile();
+    });
     el.smooth.addEventListener('change', function () {
       var v = parseFloat(el.smooth.value);
       if (!(v >= 0)) { showSmooth(); return; }
@@ -3792,12 +3894,13 @@
       };
       hook.setMaxCells = function (n) { MAX_ANALYSIS_CELLS = n; };
       hook.picks = function () {
-        return current ? current.picks.map(function (q) { return { trace: q.trace, row: q.row, check: !!q.check }; }) : [];
+        return current ? current.picks.map(function (q) { var o = {}; Object.keys(q).forEach(function (k) { o[k] = q[k]; }); return o; }) : [];
       };
       hook.auto = function () {
         return {
           on: auto.on, gate: settings.autoGate, gateY: auto.gateY, step: current && current.A ? current.A.step : null,
-          bars: auto.bars.map(function (bar) { return { trace: bar.trace, row: bar.row, kind: bar.kind, j: bar.j }; })
+          band: current && current.data ? bandRows() : null,
+          bars: auto.bars.map(function (bar) { return { trace: bar.trace, row: bar.row, kind: bar.kind, j: bar.j, ok: bar.ok, cy: bar.cy }; })
         };
       };
     }

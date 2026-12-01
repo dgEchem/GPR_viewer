@@ -100,8 +100,6 @@
 .gprv-table tbody tr { cursor: pointer; }
 .gprv-table tbody tr:hover { background: var(--gprv-bg); }
 .gprv-table tr.is-selected { background: #ffe9a3; }
-.gprv-table tr.is-check td { color: #8a4b00; font-weight: 600; }
-.gprv-table tr.is-check td:first-child::before { content: '? '; }
 
 @media (max-width: 900px) {
   .gprv { height: auto; }
@@ -114,14 +112,28 @@
   .gprv-help { display: none; }
 }
 
-/* Auto-detect: the bar shown while a preview is up. */
+/* Auto-detect: the bar shown while a preview is up. Fixed rows, so its height does not change as the count changes
+   (a bar that grew or shrank would move the plots under the pointer while the gate is being dragged). Nothing in
+   a row wraps, and the Add button keeps one width whatever number it shows. */
 .gprv-autobar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 10px;
+  display: flex; flex-direction: column; gap: 5px; padding: 6px 10px;
   background: #fff6e5; border: 1px solid #f0c98a; border-radius: 5px;
 }
-.gprv-autobar #gprv-autoCount { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 11em; }
-.gprv-autobar .gprv-hint { flex: 1 1 280px; }
-.gprv .gprv-autobar select { padding: 4px 6px; }
+.gprv-autorow { display: flex; flex-wrap: nowrap; align-items: center; gap: 12px; min-height: 30px; }
+.gprv-autorow label { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+.gprv-autobar button, .gprv-autorow > strong { white-space: nowrap; flex: none; }
+.gprv-autobar #gprv-autoAdd { min-width: 8.5em; }
+.gprv-autobar #gprv-autoCount {
+  flex: 1 1 auto; min-width: 0; font-variant-numeric: tabular-nums; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gprv-autobar .gprv-hint { margin: 0; }
+.gprv .gprv-autobar select { padding: 4px 6px; min-width: 0; flex: 0 1 auto; }
+/* a narrow window (half a screen): the count gets a line to itself, so the question is never cut off */
+@media (max-width: 1100px) {
+  .gprv-autorow:first-child { flex-wrap: wrap; row-gap: 2px; justify-content: space-between; }
+  .gprv-autobar #gprv-autoCount { order: 3; flex: 0 0 100%; }
+}
 .gprv button:disabled { opacity: .5; cursor: default; }
 .gprv .gprv-gear { padding: 2px 8px; font-size: 16px; line-height: 1.2; position: relative; }
 .gprv .gprv-gear.is-changed { border-color: #c47a00; }
@@ -130,9 +142,10 @@
   border-radius: 50%; background: #ff9f1c; border: 1px solid #8a4b00;
 }
 .gprv-autopanel {
-  flex: 1 1 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 6px 18px;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 6px 18px;
   align-items: center; padding-top: 8px; border-top: 1px solid #f0c98a;
 }
+.gprv-autowarn { grid-column: 1 / -1; margin: 0; font-weight: 600; color: #8a4b00; }
 .gprv-autopanel label { display: grid; grid-template-columns: 1fr 130px 2.6em; align-items: center; gap: 8px; }
 .gprv-autopanel output { font-variant-numeric: tabular-nums; text-align: right; }
 .gprv .gprv-reset { justify-self: start; padding: 7px 18px; font-weight: 600; background: #1c2530; border-color: #1c2530; color: #fff; }

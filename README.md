@@ -57,10 +57,13 @@ The calculation runs in the background (the page starts its own script a second 
 
 **Auto-detect** (on the scan toolbar, with the Analysis panel on) finds the bars in the orange depth band from the band-energy curve. A bar under the antenna shows on that curve as one smooth hump a few inches wide.
 
-Pressing it shows a preview and adds nothing: a hollow marker for each bar, on the scan and on the curve, and a count such as "33 found · 1 to check". The preview follows the band edges, "Average ±" and the gate as they are moved. **Add picks** adds them as ordinary picks, in one step that a single Undo takes back; **Cancel** leaves the scan as it was. Picks already on the scan are kept, and no bar is added on top of one.
+Pressing it shows a preview and adds nothing: a hollow marker for each bar, on the scan and on the curve, and a count such as "33 found · 1 flagged pick. Placement okay?". The preview follows the band edges, "Average ±" and the gate as they are moved. The **Add N picks** button says how many it will add, and adds them as ordinary picks in one step that a single Undo takes back; **Cancel** leaves the scan as it was. Picks already on the scan are kept, and no bar is added on top of one.
 
 - **Found** – a smooth, single hump at or above the gate, about as wide as the others on the scan. Jagged or narrow peaks are left out.
-- **To check** – a weaker hump where the usual spacing between the found bars says a bar should be, or a curve still high at the very start or end of the scan (a bar cut off there). These are added in orange and marked in the list until they are clicked, which confirms them, or deleted.
+- **Flagged** – a weaker hump where the usual spacing between the found bars says a bar should be, or a curve still high at the very start or end of the scan (a bar cut off there). These show as dashed orange markers and are settled in the preview: click one to approve it (it turns solid; click again to take that back), or tick **Approve all**. A flagged pick that has not been approved is left out when the picks are added, and the status line says how many were.
+- **Right-click** any marker, found or flagged, to leave that one out. It stays out until the preview is cancelled or the picks are added.
+- Both kinds of click work on the markers on the scan and on the ones on the curve. A marker that sits on a band line or on the gate line still takes a click; pressing and dragging there moves the line as usual.
+- An approval or a left-out bar belongs to that reflection. It is kept while the gate, "Average ±", the depth setting or a band edge is adjusted, as long as the marker stays within about 8 samples of where it was. Move the band to another layer and the bars there are asked about afresh.
 - **Gate** – the dashed line on the curve; drag it up or down. Humps below it are not "found".
 - **Mark depth at** – *Top edge of the reflection* (where black turns to white above the bright band; the default) or *Brightest white*. On the two scans this was measured on, the two differ by a steady 0.35 in, so use the one the dielectric was calibrated with.
 - **Gear** – the thresholds behind the rules above (how far a hump must stand out, how wide it must be, and so on), for trying the detector on other targets. **Reset to defaults** puts them and the gate back. The gear carries an orange dot while anything is off its default.
@@ -68,7 +71,8 @@ Pressing it shows a preview and adds nothing: a hollow marker for each bar, on t
 Things to know:
 
 - It marks one bar per position: the strongest reflection in the band. Where cover changes a lot along a scan, make the band deep enough to hold every bar; a bar that runs out of the band is weak on the curve and gets marked at the wrong depth. The preview shows this as a marker that is off its bar. A second, deeper layer needs the band moved and a second run.
-- The "to check" mark is kept in the browser and written to the picks CSV (`to_check` column). The portal stores only where each pick is, so the mark is gone once picks are reloaded from a project.
+- Every pick it adds is an ordinary, final pick: nothing about how it was found is kept, in the browser, the picks CSV or the portal.
+- The thresholds panel opens with a warning not to change them unless auto-detect is not working for the dataset; the defaults are set for typical reinforcing bar in concrete.
 - The rules were set against hand picks on two scans (`webtest/detect.mjs`): every hand pick was found on both, with one extra on each.
 
 ## Map tab
